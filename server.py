@@ -16,9 +16,17 @@ from urllib.parse import parse_qs, urlparse
 from attribution import QuotaStore
 from collector import discover_brain_dirs, fetch_agy_quota, find_agy_binary, scan_local_transcripts
 from crypto_sync import RoomSyncClient, generate_room_code
+from notifier import send_windows_toast
 from pdf_report import REPORT_NAME_RE, generate_daily_pdf, list_saved_reports, reports_dir
 from updater import check_github_update, download_and_apply_update, is_newer
 from version import APP_VERSION, GITHUB_REPO
+
+WINDOW_LABELS = {
+    "gemini-5h": "Gemini 5-Hour",
+    "gemini-weekly": "Gemini Weekly",
+    "3p-5h": "Partner 5-Hour",
+    "3p-weekly": "Partner Weekly",
+}
 
 
 def resolve_ui_path() -> Path:
@@ -265,10 +273,61 @@ class SyncEngine:
                     source_device=self.store.get_cfg("device_id"),
                 )
                 self._dirty_push = True
-                return True
-            self.agy_status["ok"] = False
-            self.agy_status["error"] = res.get("message") or res.get("error") or "Unknown error"
-            return False
+                ok = True
+            else:
+                self.agy_status["ok"] = False
+                self.agy_status["error"] = res.get("message") or res.get("error") or "Unknown error"
+                ok = False
+        if ok:
+            self._evaluate_alerts_and_pauses()
+        return ok
+
+    def _evaluate_alerts_and_pauses(self) -> None:
+        toasts: list[tuple[str, str]] = []
+        with self.lock:
+            settings = self.store.get_settings()
+            threshold = float(settings["alert_threshold_pct"])
+            alert_enabled = bool(settings["alert_enabled"])
+            auto_pause = bool(settings["auto_pause_on_limit"])
+            active_keys = {(p["target_device_id"], p["bucket_id"]) for p in self.store.get_active_pauses()}
+
+            for bid in ("gemini-5h", "gemini-weekly", "3p-5h", "3p-weekly"):
+                win = self.store.compute_window_attribution(bid)
+                if not win.get("available"):
+                    continue
+                rtime = win.get("reset_time") or "active"
+                wlabel = WINDOW_LABELS.get(bid, bid)
+                for m in win.get("members") or []:
+                    if m.get("is_local"):
+                        continue
+                    used = float(m.get("used_pct") or 0.0)
+                    if used >= threshold:
+                        akey = f"threshold:{bid}:{rtime}:{m['device_id']}:{int(threshold)}"
+                        title = f"QuotaSync: {m['name']} used {used:.1f}%"
+                        body = f"{m['name']} crossed your {int(threshold)}% limit on {wlabel} ({win['remaining_pct']:.1f}% left)."
+                        if self.store.record_alert_once(akey, "threshold", title, body) and alert_enabled:
+                            toasts.append((title, body))
+                        if auto_pause and (m["device_id"], bid) not in active_keys:
+                            self.store.set_pause_state(
+                                m["device_id"],
+                                bid,
+                                True,
+                                f"Auto-paused: exceeded {int(threshold)}% fair-share limit",
+                            )
+                            active_keys.add((m["device_id"], bid))
+                            self._dirty_push = True
+
+            for p in self.store.get_active_pauses():
+                if p.get("is_local_target"):
+                    wlabel = WINDOW_LABELS.get(p["bucket_id"], p["bucket_id"])
+                    akey = f"paused_me:{p['bucket_id']}:{p['reset_time']}:{int(p['updated_at'])}"
+                    title = "QuotaSync: Fair-Share Limit Reached"
+                    body = f"{p['set_by_name']} paused {wlabel} until quota reset. {p['reason']}".strip()
+                    if self.store.record_alert_once(akey, "paused", title, body) and alert_enabled:
+                        toasts.append((title, body))
+
+        for t, b in toasts:
+            send_windows_toast(t, b)
 
     def _room_sync(self, force_push: bool = False) -> None:
         settings = self.store.get_settings()
@@ -309,6 +368,7 @@ class SyncEngine:
 
         if peer_newer and (time.time() - self._last_update_check >= 30.0):
             threading.Thread(target=self._check_update, daemon=True).start()
+        self._evaluate_alerts_and_pauses()
 
     def sync_now(self, force_push: bool = True) -> dict[str, Any]:
         with self.lock:
@@ -529,6 +589,33 @@ def make_server(engine: SyncEngine, port: int = 0, on_shutdown=None) -> Threadin
                 if path == "/api/update/apply":
                     res = engine.apply_update_async(on_shutdown or (lambda: None))
                     self._send_json(res, status=200 if res.get("ok") else 400)
+                    return
+                if path == "/api/pause":
+                    body = self._read_json()
+                    tid = str(body.get("device_id") or "")
+                    bid = str(body.get("bucket_id") or "gemini-5h")
+                    paused = bool(body.get("paused"))
+                    reason = str(body.get("reason") or "")
+                    if not tid:
+                        self._send_json({"error": "Missing device_id"}, status=400)
+                        return
+                    with engine.lock:
+                        engine.store.set_pause_state(tid, bid, paused, reason)
+                        engine._dirty_push = True
+                    threading.Thread(target=engine.sync_now, kwargs={"force_push": True}, daemon=True).start()
+                    self._send_json(engine.get_state())
+                    return
+                if path == "/api/alerts/dismiss":
+                    body = self._read_json()
+                    akey = str(body.get("alert_key") or "")
+                    if akey:
+                        with engine.lock:
+                            engine.store.dismiss_alert(akey)
+                    self._send_json(engine.get_state())
+                    return
+                if path == "/api/alerts/test":
+                    send_windows_toast("QuotaSync Test Alert", "Windows desktop notifications are working!")
+                    self._send_json({"ok": True})
                     return
                 self.send_error(404)
             except Exception as exc:

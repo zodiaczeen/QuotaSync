@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 import tempfile
 import time
@@ -9,6 +10,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+os.environ["QUOTASYNC_NO_TOAST"] = "1"
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from attribution import QuotaStore
@@ -345,6 +347,73 @@ class TestWindowLifecycle(unittest.TestCase):
                 self.assertFalse(engine._check_window_lifecycle(future2))
             self.assertTrue(engine._check_window_lifecycle(future2))
             store.close()
+
+
+class TestV13AlertsAndPauses(unittest.TestCase):
+    def test_alert_defaults_and_updates(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            store = QuotaStore(Path(td) / "al1.db")
+            s = store.get_settings()
+            self.assertEqual(s["alert_threshold_pct"], 50)
+            self.assertTrue(s["alert_enabled"])
+            self.assertFalse(s["auto_pause_on_limit"])
+
+            store.update_settings({"alert_threshold_pct": 65, "alert_enabled": False, "auto_pause_on_limit": True})
+            s2 = store.get_settings()
+            self.assertEqual(s2["alert_threshold_pct"], 65)
+            self.assertFalse(s2["alert_enabled"])
+            self.assertTrue(s2["auto_pause_on_limit"])
+            store.close()
+
+    def test_threshold_alert_dedup_and_auto_pause(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            me = QuotaStore(Path(td) / "me.db")
+            gf = QuotaStore(Path(td) / "gf.db")
+            me.update_settings({"member_name": "Ayush", "auto_pause_on_limit": True, "alert_threshold_pct": 50})
+            gf.update_settings({"member_name": "Partner", "member_color": "#ff6ec7"})
+
+            now = time.time()
+            reset1 = "2026-12-27T08:00:00Z"
+            gf.record_local_turns([{
+                "conv_id": "g1", "step_index": 1, "ts": now - 60, "group": "gemini",
+                "model": "gemini-4-neon-high", "tier": "Gemini Neon",
+                "input_tokens": 5000, "cache_tokens": 0, "output_tokens": 1000, "weighted_cost": 5000.0,
+            }])
+            me.merge_remote_payload(gf.build_sync_payload())
+            me.record_quota_snapshot(now, {"gemini-5h": {"group": "gemini", "window": "5h", "remaining_fraction": 0.40, "reset_time": reset1, "reset_ts": now + 14400}}, "local")
+
+            engine = SyncEngine(me)
+            toasts = []
+            with mock.patch("server.send_windows_toast", side_effect=lambda t, b: toasts.append((t, b))):
+                engine._evaluate_alerts_and_pauses()
+                engine._evaluate_alerts_and_pauses()  # must NOT duplicate!
+
+            self.assertEqual(len(toasts), 1)
+            self.assertIn("60.0%", toasts[0][0])
+            pauses = me.get_active_pauses()
+            self.assertEqual(len(pauses), 1)
+            self.assertEqual(pauses[0]["target_device_id"], gf.get_cfg("device_id"))
+
+            # Sync pause to GF -> GF sees is_local_target=True
+            gf.merge_remote_payload(me.build_sync_payload())
+            gf_pauses = gf.get_active_pauses()
+            self.assertEqual(len(gf_pauses), 1)
+            self.assertTrue(gf_pauses[0]["is_local_target"])
+
+            # Resume via LWW
+            time.sleep(0.02)
+            me.set_pause_state(gf.get_cfg("device_id"), "gemini-5h", False, "Resumed")
+            gf.merge_remote_payload(me.build_sync_payload())
+            self.assertEqual(gf.get_active_pauses(), [])
+
+            # Pause auto-expires when a new reset_time snapshot appears
+            me.set_pause_state(gf.get_cfg("device_id"), "gemini-5h", True, "Paused again")
+            self.assertEqual(len(me.get_active_pauses()), 1)
+            me.record_quota_snapshot(now + 60, {"gemini-5h": {"group": "gemini", "window": "5h", "remaining_fraction": 1.0, "reset_time": "2026-12-27T13:00:00Z", "reset_ts": now + 32400}}, "local")
+            self.assertEqual(me.get_active_pauses(), [])
+
+            me.close()
+            gf.close()
 
 
 if __name__ == "__main__":

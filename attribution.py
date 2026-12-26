@@ -114,6 +114,28 @@ class QuotaStore:
                 source_device TEXT NOT NULL
             );
             CREATE INDEX IF NOT EXISTS idx_qsnap_bucket ON quota_snapshots(bucket_id, reset_time, captured_at);
+
+            CREATE TABLE IF NOT EXISTS pause_states (
+                target_device_id TEXT NOT NULL,
+                bucket_id TEXT NOT NULL,
+                reset_time TEXT NOT NULL,
+                reset_ts REAL,
+                paused INTEGER NOT NULL,
+                reason TEXT NOT NULL,
+                set_by_device TEXT NOT NULL,
+                set_by_name TEXT NOT NULL,
+                updated_at REAL NOT NULL,
+                PRIMARY KEY (target_device_id, bucket_id)
+            );
+
+            CREATE TABLE IF NOT EXISTS alerts_log (
+                alert_key TEXT PRIMARY KEY,
+                created_at REAL NOT NULL,
+                kind TEXT NOT NULL,
+                title TEXT NOT NULL,
+                body TEXT NOT NULL,
+                dismissed INTEGER NOT NULL DEFAULT 0
+            );
             """
         )
         self.conn.commit()
@@ -133,6 +155,12 @@ class QuotaStore:
             self.set_cfg("relay_url", DEFAULT_RELAY_URL)
         if self.get_cfg("auto_update") == "":
             self.set_cfg("auto_update", "1")
+        if self.get_cfg("alert_threshold_pct") == "":
+            self.set_cfg("alert_threshold_pct", "50")
+        if self.get_cfg("alert_enabled") == "":
+            self.set_cfg("alert_enabled", "1")
+        if self.get_cfg("auto_pause_on_limit") == "":
+            self.set_cfg("auto_pause_on_limit", "0")
         self.upsert_device(
             self.get_cfg("device_id"),
             self.get_cfg("member_name"),
@@ -161,6 +189,9 @@ class QuotaStore:
             "relay_url": self.get_cfg("relay_url", DEFAULT_RELAY_URL),
             "agy_path": self.get_cfg("agy_path", ""),
             "auto_update": self.get_cfg("auto_update", "1") == "1",
+            "alert_threshold_pct": int(float(self.get_cfg("alert_threshold_pct", "50") or 50)),
+            "alert_enabled": self.get_cfg("alert_enabled", "1") == "1",
+            "auto_pause_on_limit": self.get_cfg("auto_pause_on_limit", "0") == "1",
         }
 
     def update_settings(self, data: dict[str, Any]) -> dict[str, Any]:
@@ -178,6 +209,17 @@ class QuotaStore:
             self.set_cfg("agy_path", str(data["agy_path"]).strip())
         if "auto_update" in data:
             self.set_cfg("auto_update", "1" if bool(data["auto_update"]) else "0")
+        if "alert_threshold_pct" in data:
+            try:
+                val = int(float(data["alert_threshold_pct"]))
+            except Exception:
+                val = 50
+            val = max(5, min(100, val))
+            self.set_cfg("alert_threshold_pct", str(val))
+        if "alert_enabled" in data:
+            self.set_cfg("alert_enabled", "1" if bool(data["alert_enabled"]) else "0")
+        if "auto_pause_on_limit" in data:
+            self.set_cfg("auto_pause_on_limit", "1" if bool(data["auto_pause_on_limit"]) else "0")
         self.upsert_device(
             self.get_cfg("device_id"),
             self.get_cfg("member_name"),
@@ -387,6 +429,15 @@ class QuotaStore:
                     sr["reset_time"],
                     sr["reset_ts"],
                 ])
+        p_rows = self.conn.execute(
+            """
+            SELECT target_device_id, bucket_id, reset_time, reset_ts, paused, reason, set_by_device, set_by_name, updated_at
+            FROM pause_states
+            WHERE updated_at >= ?
+            """,
+            (cutoff,),
+        ).fetchall()
+        pauses_out = [dict(r) for r in p_rows]
         return {
             "v": 1,
             "app_version": APP_VERSION,
@@ -397,6 +448,7 @@ class QuotaStore:
             "last_active": round(float(dev["last_active"]) if dev else 0.0, 1),
             "buckets": compact_buckets,
             "snaps": snaps,
+            "pauses": pauses_out,
         }
 
     def merge_remote_payload(self, payload: dict[str, Any]) -> bool:
@@ -454,8 +506,118 @@ class QuotaStore:
                 source_device=rem_dev,
             )
 
+        for p in payload.get("pauses") or []:
+            if isinstance(p, dict):
+                self.merge_pause_row(p)
+
         self.conn.commit()
         return True
+
+    def set_pause_state(self, target_device_id: str, bucket_id: str, paused: bool, reason: str = "") -> dict[str, Any]:
+        snap = self.conn.execute(
+            "SELECT reset_time, reset_ts FROM quota_snapshots WHERE bucket_id=? ORDER BY captured_at DESC LIMIT 1",
+            (bucket_id,),
+        ).fetchone()
+        if snap:
+            rtime = str(snap["reset_time"] or "")
+            rts = snap["reset_ts"]
+        else:
+            rtime = ""
+            rts = _now_ts() + WINDOW_SECONDS.get("weekly" if "weekly" in bucket_id else "5h", 18000)
+        row = {
+            "target_device_id": str(target_device_id),
+            "bucket_id": str(bucket_id),
+            "reset_time": rtime,
+            "reset_ts": float(rts) if rts is not None else None,
+            "paused": 1 if paused else 0,
+            "reason": str(reason or "")[:160],
+            "set_by_device": self.get_cfg("device_id"),
+            "set_by_name": self.get_cfg("member_name"),
+            "updated_at": _now_ts(),
+        }
+        self.merge_pause_row(row)
+        self.conn.commit()
+        return row
+
+    def merge_pause_row(self, row: dict[str, Any]) -> None:
+        tid = str(row.get("target_device_id") or "")
+        bid = str(row.get("bucket_id") or "")
+        if not tid or not bid:
+            return
+        self.conn.execute(
+            """
+            INSERT INTO pause_states
+            (target_device_id, bucket_id, reset_time, reset_ts, paused, reason, set_by_device, set_by_name, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(target_device_id, bucket_id) DO UPDATE SET
+                reset_time=excluded.reset_time,
+                reset_ts=excluded.reset_ts,
+                paused=excluded.paused,
+                reason=excluded.reason,
+                set_by_device=excluded.set_by_device,
+                set_by_name=excluded.set_by_name,
+                updated_at=excluded.updated_at
+            WHERE excluded.updated_at >= pause_states.updated_at
+            """,
+            (
+                tid,
+                bid,
+                str(row.get("reset_time") or ""),
+                float(row["reset_ts"]) if row.get("reset_ts") is not None else None,
+                1 if int(row.get("paused") or 0) else 0,
+                str(row.get("reason") or "")[:160],
+                str(row.get("set_by_device") or ""),
+                str(row.get("set_by_name") or "Partner")[:24],
+                float(row.get("updated_at") or _now_ts()),
+            ),
+        )
+
+    def get_active_pauses(self) -> list[dict[str, Any]]:
+        now = _now_ts()
+        local_dev = self.get_cfg("device_id")
+        devices = {r["device_id"]: r["name"] for r in self.conn.execute("SELECT device_id, name FROM devices").fetchall()}
+        latest_resets = {}
+        for bid in ("gemini-5h", "gemini-weekly", "3p-5h", "3p-weekly"):
+            sr = self.conn.execute(
+                "SELECT reset_time FROM quota_snapshots WHERE bucket_id=? ORDER BY captured_at DESC LIMIT 1",
+                (bid,),
+            ).fetchone()
+            if sr and sr["reset_time"]:
+                latest_resets[bid] = str(sr["reset_time"])
+        rows = self.conn.execute("SELECT * FROM pause_states WHERE paused=1 ORDER BY updated_at DESC").fetchall()
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            rts = r["reset_ts"]
+            if rts is not None and now >= float(rts):
+                continue
+            rtime = str(r["reset_time"] or "")
+            lat_rt = latest_resets.get(r["bucket_id"], "")
+            if rtime and lat_rt and lat_rt != rtime:
+                continue
+            d = dict(r)
+            d["target_name"] = devices.get(d["target_device_id"], d["target_device_id"][:8])
+            d["is_local_target"] = (d["target_device_id"] == local_dev)
+            out.append(d)
+        return out
+
+    def record_alert_once(self, alert_key: str, kind: str, title: str, body: str) -> bool:
+        cur = self.conn.execute(
+            "INSERT OR IGNORE INTO alerts_log(alert_key, created_at, kind, title, body, dismissed) VALUES (?, ?, ?, ?, ?, 0)",
+            (str(alert_key), _now_ts(), str(kind)[:24], str(title)[:120], str(body)[:280]),
+        )
+        self.conn.commit()
+        return cur.rowcount > 0
+
+    def get_recent_alerts(self, limit: int = 10) -> list[dict[str, Any]]:
+        rows = self.conn.execute(
+            "SELECT alert_key, created_at, kind, title, body FROM alerts_log WHERE dismissed=0 ORDER BY created_at DESC LIMIT ?",
+            (int(limit),),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def dismiss_alert(self, alert_key: str) -> None:
+        self.conn.execute("UPDATE alerts_log SET dismissed=1 WHERE alert_key=?", (str(alert_key),))
+        self.conn.commit()
 
     def _member_costs_in_range(self, grp: str, t0: float, t1: float) -> dict[str, dict[str, Any]]:
         """Sum cost-weighted token usage per device_id overlapping [t0, t1] (weighted by overlap)."""
@@ -821,4 +983,6 @@ class QuotaStore:
             "update_status": update_status or {},
             "sync_status": sync_status,
             "agy_status": agy_status,
+            "active_pauses": self.get_active_pauses(),
+            "alerts": self.get_recent_alerts(10),
         }

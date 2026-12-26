@@ -1,0 +1,69 @@
+"""Native Windows desktop notifications for QuotaSync (WinRT Toast + NotifyIcon fallback)."""
+from __future__ import annotations
+
+import os
+import subprocess
+from xml.sax.saxutils import escape as xml_escape
+
+
+def _ps_quote(s: str) -> str:
+    return "'" + str(s).replace("'", "''") + "'"
+
+
+def send_windows_toast(title: str, body: str) -> bool:
+    """Display a non-blocking native Windows toast notification (falls back to NotifyIcon balloon)."""
+    if os.environ.get("QUOTASYNC_NO_TOAST") == "1" or os.name != "nt":
+        return False
+
+    t_clean = str(title or "QuotaSync")[:80]
+    b_clean = str(body or "")[:240]
+    t_xml = xml_escape(t_clean)
+    b_xml = xml_escape(b_clean)
+
+    ps_script = f"""
+$ErrorActionPreference = 'Stop'
+$title = {_ps_quote(t_clean)}
+$body = {_ps_quote(b_clean)}
+$xmlText = @"
+<toast>
+  <visual>
+    <binding template="ToastGeneric">
+      <text>{t_xml}</text>
+      <text>{b_xml}</text>
+    </binding>
+  </visual>
+</toast>
+"@
+try {{
+  [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null
+  [Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime] | Out-Null
+  $doc = New-Object Windows.Data.Xml.Dom.XmlDocument
+  $doc.LoadXml($xmlText)
+  $toast = New-Object Windows.UI.Notifications.ToastNotification $doc
+  $appId = '{{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}}\\WindowsPowerShell\\v1.0\\powershell.exe'
+  [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($appId).Show($toast)
+}} catch {{
+  try {{
+    Add-Type -AssemblyName System.Windows.Forms
+    Add-Type -AssemblyName System.Drawing
+    $n = New-Object System.Windows.Forms.NotifyIcon
+    $n.Icon = [System.Drawing.SystemIcons]::Information
+    $n.Visible = $true
+    $n.ShowBalloonTip(7000, $title, $body, [System.Windows.Forms.ToolTipIcon]::Info)
+    Start-Sleep -Seconds 8
+    $n.Dispose()
+  }} catch {{}}
+}}
+"""
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    try:
+        subprocess.Popen(
+            ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps_script],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            creationflags=flags,
+            close_fds=True,
+        )
+        return True
+    except Exception:
+        return False

@@ -216,6 +216,8 @@
   </header>
 
   <div id="update-banner" class="banner ok" hidden></div>
+  <div id="pause-banner" class="banner" style="background:rgba(255,107,107,0.14);border-color:rgba(255,107,107,0.45);color:#ffd4d4" hidden></div>
+  <div id="alert-banner" class="banner" hidden></div>
   <div id="pair-banner" class="banner" hidden></div>
 
   <!-- DASHBOARD TAB -->
@@ -312,6 +314,25 @@
           </div>
           <div class="note">Give this exact Room Code + <strong>QuotaSync.exe</strong> to your girlfriend. Both PCs encrypt everything with this code before syncing over HTTPS.</div>
         </div>
+        <div class="divider"></div>
+        <div class="form-row">
+          <label for="inp-threshold">Fair-Share Alert Limit (%)</label>
+          <div class="inline">
+            <input type="number" class="input" id="inp-threshold" min="5" max="100" step="5" value="50" style="max-width:110px">
+            <span class="note">Alert when partner uses this % of a 5-hour or weekly quota.</span>
+          </div>
+        </div>
+        <label class="inline" style="margin-bottom:8px;cursor:pointer;font-size:12.5px;color:#dceaff">
+          <input type="checkbox" id="chk-alert-enabled" style="accent-color:#38e8ff;width:15px;height:15px">
+          <span>Windows desktop notification when partner crosses limit</span>
+        </label>
+        <div class="inline" style="margin-bottom:10px">
+          <button type="button" class="btn btn-ghost" id="btn-test-toast" style="padding:5px 10px;font-size:11.5px">Test Notification</button>
+        </div>
+        <label class="inline" style="margin-bottom:12px;cursor:pointer;font-size:12.5px;color:#dceaff">
+          <input type="checkbox" id="chk-auto-pause" style="accent-color:#ff6b6b;width:15px;height:15px">
+          <span>Auto-pause partner until quota reset when they exceed limit</span>
+        </label>
         <div class="inline" style="margin-top:8px">
           <button type="button" class="btn" id="btn-save-settings">Save &amp; Sync</button>
           <button type="button" class="btn btn-ghost" id="btn-new-room">Generate New Code</button>
@@ -461,8 +482,14 @@ function renderMembers() {
     box.innerHTML = `<div class="note">No quota snapshot yet. Click <strong>Sync Now</strong> once <code>agy</code> CLI is installed.</div>`;
     return;
   }
+  const activePauses = STATE?.active_pauses || [];
   const cards = (win.members || []).map(m => {
     const models = (m.top_models || []).map(t => `<span class="tag">${esc(t)}</span>`).join("");
+    const pauseRec = activePauses.find(p => p.target_device_id === m.device_id && p.bucket_id === ACTIVE_WIN);
+    const pauseBadge = pauseRec ? `<span class="m-badge" style="background:rgba(255,107,107,0.22);color:#ffb3b3;border:1px solid rgba(255,107,107,0.45)">PAUSED</span>` : "";
+    const pauseBtn = !m.is_local
+      ? `<div class="inline" style="margin-top:10px;justify-content:flex-end"><button type="button" class="btn ${pauseRec ? "" : "btn-ghost"}" style="padding:5px 10px;font-size:11.5px;${pauseRec ? "border-color:rgba(61,232,143,0.45);background:rgba(61,232,143,0.16)" : "border-color:rgba(255,107,107,0.4);color:#ffd0d0"}" data-pause-dev="${esc(m.device_id)}" data-pause-state="${pauseRec ? "0" : "1"}">${pauseRec ? "Resume Access" : "Pause Until Reset"}</button></div>`
+      : "";
     return `
       <div class="m-card">
         <div class="m-accent" style="background:${esc(m.color)}"></div>
@@ -471,6 +498,7 @@ function renderMembers() {
             <span class="leg-dot" style="background:${esc(m.color)};box-shadow:0 0 8px ${esc(m.color)}"></span>
             ${esc(m.name)}
             ${m.is_local ? `<span class="m-badge">This PC</span>` : `<span class="m-badge">Partner</span>`}
+            ${pauseBadge}
           </div>
           <span class="card-sub">${m.last_active ? "Active " + fmtAgo(m.last_active) : "No turns yet"}</span>
         </div>
@@ -481,6 +509,7 @@ function renderMembers() {
           <div class="m-stat"><small>Output</small><strong>${fmtTok(m.output_tokens)}</strong></div>
         </div>
         ${models ? `<div class="m-models">${models}</div>` : ""}
+        ${pauseBtn}
       </div>
     `;
   });
@@ -498,6 +527,29 @@ function renderMembers() {
     `);
   }
   box.innerHTML = cards.join("");
+  box.querySelectorAll("[data-pause-dev]").forEach(btn => {
+    btn.addEventListener("click", async () => {
+      const devId = btn.dataset.pauseDev;
+      const pause = btn.dataset.pauseState === "1";
+      btn.disabled = true;
+      const r = await fetch("/api/pause", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          device_id: devId,
+          bucket_id: ACTIVE_WIN,
+          paused: pause,
+          reason: pause ? "Fair-share limit reached — please wait until quota resets" : "",
+        }),
+      });
+      if (r.ok) {
+        renderAll(await r.json());
+        toast(pause ? "Fair-share pause sent until reset!" : "Access resumed!");
+      } else {
+        btn.disabled = false;
+      }
+    });
+  });
 }
 
 function renderTimeline() {
@@ -599,11 +651,45 @@ function renderSettingsOnce(s) {
     $("#inp-name").value = s.member_name || "";
     $("#inp-room").value = s.room_code || "";
     SELECTED_COLOR = s.member_color || "#38e8ff";
+    if ($("#inp-threshold")) $("#inp-threshold").value = String(s.alert_threshold_pct ?? 50);
     $("#inp-name").dataset.loaded = "1";
   }
+  if ($("#chk-alert-enabled")) $("#chk-alert-enabled").checked = s.alert_enabled !== false;
+  if ($("#chk-auto-pause")) $("#chk-auto-pause").checked = Boolean(s.auto_pause_on_limit);
   document.querySelectorAll("#color-swatches .swatch").forEach(btn => {
     btn.classList.toggle("active", btn.dataset.color === SELECTED_COLOR);
   });
+}
+
+function renderPauseAndAlerts(st) {
+  const winNames = { "gemini-5h": "Gemini 5-Hour", "gemini-weekly": "Gemini Weekly", "3p-5h": "Partner 5-Hour", "3p-weekly": "Partner Weekly" };
+  const myPause = (st.active_pauses || []).find(p => p.is_local_target);
+  const pBanner = $("#pause-banner");
+  if (myPause) {
+    pBanner.hidden = false;
+    pBanner.innerHTML = `<span><strong>Fair-Share Quota Paused Until Reset</strong> &mdash; ${esc(myPause.set_by_name)} paused <strong>${esc(winNames[myPause.bucket_id] || myPause.bucket_id)}</strong>. ${myPause.reason ? esc(myPause.reason) + " &middot; " : ""}<strong>${esc(fmtCountdown(myPause.reset_ts))}</strong> (${esc(fmtLocalTime(myPause.reset_ts))})</span>`;
+  } else {
+    pBanner.hidden = true;
+  }
+
+  const alerts = st.alerts || [];
+  const aBanner = $("#alert-banner");
+  if (alerts.length) {
+    const a = alerts[0];
+    aBanner.hidden = false;
+    aBanner.innerHTML = `<span><strong>${esc(a.title)}</strong> &mdash; ${esc(a.body)}</span><button type="button" class="btn btn-ghost" id="btn-dismiss-alert" style="padding:4px 10px;font-size:11.5px">Dismiss</button>`;
+    const dBtn = aBanner.querySelector("#btn-dismiss-alert");
+    if (dBtn) dBtn.addEventListener("click", async () => {
+      const r = await fetch("/api/alerts/dismiss", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ alert_key: a.alert_key }),
+      });
+      if (r.ok) renderAll(await r.json());
+    });
+  } else {
+    aBanner.hidden = true;
+  }
 }
 
 function renderUpdateBanner() {
@@ -642,6 +728,7 @@ function renderAll(st) {
   const devs = st.devices || [];
 
   renderUpdateBanner();
+  renderPauseAndAlerts(st);
 
   const dot = $("#sync-dot");
   dot.className = "dot" + (sync.state === "error" ? " err" : (devs.length < 2 ? " warn" : ""));
@@ -779,11 +866,15 @@ $("#btn-save-settings").addEventListener("click", async () => {
     member_name: $("#inp-name").value.trim(),
     member_color: SELECTED_COLOR,
     room_code: $("#inp-room").value.trim(),
+    alert_threshold_pct: Number($("#inp-threshold").value || 50),
+    alert_enabled: Boolean($("#chk-alert-enabled").checked),
+    auto_pause_on_limit: Boolean($("#chk-auto-pause").checked),
   };
   const r = await fetch("/api/settings", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
   if (r.ok) {
     const st = await r.json();
     $("#inp-room").value = st.settings.room_code;
+    $("#inp-threshold").value = String(st.settings.alert_threshold_pct ?? 50);
     renderAll(st);
     toast("Saved & syncing!");
   }
@@ -863,6 +954,35 @@ $("#chk-auto-update").addEventListener("change", async e => {
   }
 });
 
+$("#chk-alert-enabled").addEventListener("change", async e => {
+  const r = await fetch("/api/settings", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ alert_enabled: Boolean(e.target.checked) }),
+  });
+  if (r.ok) {
+    renderAll(await r.json());
+    toast(e.target.checked ? "Desktop alerts enabled" : "Desktop alerts muted");
+  }
+});
+
+$("#chk-auto-pause").addEventListener("change", async e => {
+  const r = await fetch("/api/settings", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ auto_pause_on_limit: Boolean(e.target.checked) }),
+  });
+  if (r.ok) {
+    renderAll(await r.json());
+    toast(e.target.checked ? "Auto-pause enabled" : "Auto-pause disabled");
+  }
+});
+
+$("#btn-test-toast").addEventListener("click", async () => {
+  const r = await fetch("/api/alerts/test", { method: "POST" });
+  if (r.ok) toast("Sent Windows test notification!");
+});
+
 window.addEventListener("pagehide", () => {
   try { navigator.sendBeacon("/api/window-closing", "{}"); } catch {}
 });
@@ -872,6 +992,9 @@ setInterval(fetchState, 3000);
 setInterval(() => {
   if (STATE?.update_status?.auto_update_at && STATE.update_status.auto_update_at > Date.now() / 1000) {
     renderUpdateBanner();
+  }
+  if (STATE?.active_pauses?.some(p => p.is_local_target)) {
+    renderPauseAndAlerts(STATE);
   }
 }, 1000);
 </script>
