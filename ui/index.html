@@ -1,0 +1,808 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>QuotaSync — Shared Antigravity Monitor</title>
+<style>
+  :root {
+    --bg: #070b12;
+    --bg2: #0d1420;
+    --card: rgba(16, 24, 38, 0.86);
+    --card-border: rgba(110, 150, 210, 0.16);
+    --text: #eef5ff;
+    --muted: #8ea4c4;
+    --cyan: #38e8ff;
+    --pink: #ff6ec7;
+    --violet: #a882ff;
+    --green: #3de88f;
+    --amber: #ffaa42;
+    --red: #ff6b6b;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    min-height: 100%;
+    background:
+      radial-gradient(900px 420px at 14% -5%, rgba(56, 232, 255, 0.12), transparent 60%),
+      radial-gradient(760px 400px at 88% 0%, rgba(168, 130, 255, 0.14), transparent 58%),
+      var(--bg);
+    color: var(--text);
+    font-family: "Segoe UI", system-ui, -apple-system, sans-serif;
+    font-size: 14px;
+    line-height: 1.4;
+  }
+  .shell { max-width: 1120px; margin: 0 auto; padding: 18px 20px 32px; }
+
+  /* Header */
+  .topbar {
+    display: flex; align-items: center; justify-content: space-between; gap: 12px;
+    padding: 12px 16px; border-radius: 16px;
+    background: var(--card); border: 1px solid var(--card-border);
+    backdrop-filter: blur(14px);
+    flex-wrap: wrap;
+  }
+  .brand { display: flex; align-items: center; gap: 10px; }
+  .logo {
+    width: 34px; height: 34px; border-radius: 10px;
+    display: grid; place-items: center; font-weight: 900; font-size: 13px; color: #05111a;
+    background: linear-gradient(135deg, var(--cyan), var(--violet));
+    box-shadow: 0 0 18px rgba(56, 232, 255, 0.25);
+  }
+  .brand h1 { font-size: 17px; font-weight: 800; letter-spacing: -0.02em; }
+  .brand small { display: block; font-size: 11px; color: var(--muted); font-weight: 600; }
+
+  .nav-pills { display: flex; gap: 4px; background: rgba(6, 10, 18, 0.7); padding: 4px; border-radius: 10px; border: 1px solid rgba(255,255,255,0.06); }
+  .nav-btn {
+    border: 0; background: transparent; color: var(--muted); font-weight: 700; font-size: 12.5px;
+    padding: 6px 12px; border-radius: 7px; cursor: pointer; transition: 0.15s;
+  }
+  .nav-btn.active { background: rgba(56, 232, 255, 0.16); color: #fff; box-shadow: inset 0 0 0 1px rgba(56, 232, 255, 0.35); }
+  .nav-btn:hover:not(.active) { color: #dceaff; }
+
+  .top-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .pill {
+    display: inline-flex; align-items: center; gap: 6px; padding: 6px 10px; border-radius: 999px;
+    font-size: 11.5px; font-weight: 700; border: 1px solid var(--card-border);
+    background: rgba(10, 16, 28, 0.85); color: #cfe0f5;
+  }
+  .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--green); box-shadow: 0 0 8px var(--green); }
+  .dot.warn { background: var(--amber); box-shadow: 0 0 8px var(--amber); }
+  .dot.err { background: var(--red); box-shadow: 0 0 8px var(--red); }
+  .btn {
+    border: 1px solid rgba(56, 232, 255, 0.35); background: rgba(56, 232, 255, 0.14);
+    color: #fff; font-weight: 700; font-size: 12.5px; padding: 7px 13px; border-radius: 9px;
+    cursor: pointer; transition: 0.15s;
+  }
+  .btn:hover { background: rgba(56, 232, 255, 0.24); }
+  .btn:disabled { opacity: 0.5; cursor: wait; }
+  .btn-ghost { border-color: var(--card-border); background: rgba(255,255,255,0.04); color: #d8e6f8; }
+  .btn-ghost:hover { background: rgba(255,255,255,0.09); }
+  .room-chip { cursor: pointer; font-family: ui-monospace, Consolas, monospace; color: var(--cyan); }
+
+  /* Notice Banner */
+  .banner {
+    margin-top: 14px; padding: 11px 15px; border-radius: 12px;
+    display: flex; align-items: center; justify-content: space-between; gap: 12px;
+    background: rgba(255, 170, 66, 0.1); border: 1px solid rgba(255, 170, 66, 0.3); color: #ffdfb3;
+    font-size: 12.5px;
+  }
+  .banner strong { color: #fff; }
+  .banner.ok { background: rgba(61, 232, 143, 0.08); border-color: rgba(61, 232, 143, 0.26); color: #b9f7d6; }
+
+  /* Grid */
+  .grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; margin-top: 14px; }
+  @media (max-width: 820px) { .grid-2 { grid-template-columns: 1fr; } }
+
+  .card {
+    background: var(--card); border: 1px solid var(--card-border); border-radius: 16px;
+    padding: 16px 18px; backdrop-filter: blur(12px);
+  }
+  .card-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 10px; margin-bottom: 12px; }
+  .card-title { font-size: 16px; font-weight: 800; display: flex; align-items: center; gap: 8px; }
+  .card-sub { font-size: 11.5px; color: var(--muted); }
+  .star { width: 10px; height: 10px; border-radius: 3px; transform: rotate(45deg); display: inline-block; }
+
+  .big-pct { font-size: 38px; font-weight: 900; letter-spacing: -0.03em; line-height: 1; }
+  .big-pct small { font-size: 13px; font-weight: 600; color: var(--muted); margin-left: 4px; }
+  .meta-row { display: flex; justify-content: space-between; align-items: center; font-size: 12px; color: var(--muted); margin-top: 6px; }
+  .meta-row strong { color: #e2efff; }
+
+  /* Stacked Split Bar */
+  .split-bar {
+    height: 12px; border-radius: 999px; background: rgba(255, 255, 255, 0.08);
+    overflow: hidden; display: flex; margin-top: 8px;
+    box-shadow: inset 0 1px 2px rgba(0,0,0,0.45);
+  }
+  .seg { height: 100%; transition: width 0.35s ease; }
+  .seg-unattr { background: rgba(148, 163, 184, 0.45); }
+  .bar-legend { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 7px; font-size: 11.5px; color: #c7d9f0; }
+  .leg-item { display: inline-flex; align-items: center; gap: 5px; }
+  .leg-dot { width: 8px; height: 8px; border-radius: 50%; }
+
+  .divider { height: 1px; background: rgba(255,255,255,0.07); margin: 14px 0 12px; }
+  .mini-head { display: flex; justify-content: space-between; align-items: baseline; font-size: 12.5px; }
+  .mini-head strong { font-size: 14.5px; }
+
+  /* Section Header */
+  .section { margin-top: 14px; }
+  .section-bar { display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 10px; }
+  .section-bar h2 { font-size: 15px; font-weight: 800; }
+  .seg-tabs { display: flex; gap: 4px; flex-wrap: wrap; }
+  .seg-btn {
+    border: 1px solid var(--card-border); background: rgba(10,16,28,0.65); color: var(--muted);
+    font-size: 11.5px; font-weight: 700; padding: 5px 10px; border-radius: 8px; cursor: pointer;
+  }
+  .seg-btn.active { background: rgba(56, 232, 255, 0.16); color: #fff; border-color: rgba(56, 232, 255, 0.45); }
+
+  /* Member Cards */
+  .member-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 12px; }
+  .m-card {
+    background: rgba(10, 16, 28, 0.72); border: 1px solid var(--card-border); border-radius: 13px;
+    padding: 14px 16px; position: relative; overflow: hidden;
+  }
+  .m-accent { position: absolute; top: 0; left: 0; right: 0; height: 3px; }
+  .m-top { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 8px; }
+  .m-name { font-size: 15px; font-weight: 800; display: flex; align-items: center; gap: 7px; }
+  .m-badge { font-size: 10.5px; font-weight: 700; padding: 2px 7px; border-radius: 999px; background: rgba(255,255,255,0.08); color: #d0e1f9; }
+  .m-pct { font-size: 28px; font-weight: 900; letter-spacing: -0.02em; }
+  .m-pct small { font-size: 12px; color: var(--muted); font-weight: 600; margin-left: 5px; }
+  .m-stats { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-top: 10px; padding-top: 10px; border-top: 1px solid rgba(255,255,255,0.06); }
+  .m-stat small { display: block; font-size: 10.5px; color: var(--muted); }
+  .m-stat strong { font-size: 12.5px; color: #eef5ff; }
+  .m-models { margin-top: 8px; display: flex; gap: 5px; flex-wrap: wrap; }
+  .tag { font-size: 10.5px; padding: 2px 7px; border-radius: 6px; background: rgba(168, 130, 255, 0.14); color: #d8c8ff; border: 1px solid rgba(168,130,255,0.22); }
+
+  /* Chart */
+  .chart-wrap { width: 100%; overflow: hidden; }
+  svg.chart { width: 100%; height: 170px; display: block; }
+
+  /* History table */
+  table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+  th { text-align: left; color: var(--muted); font-weight: 700; padding: 8px 10px; border-bottom: 1px solid var(--card-border); font-size: 11.5px; text-transform: uppercase; letter-spacing: 0.04em; }
+  td { padding: 9px 10px; border-bottom: 1px solid rgba(255,255,255,0.05); }
+  tr:last-child td { border-bottom: 0; }
+
+  /* Settings */
+  .form-row { display: flex; flex-direction: column; gap: 6px; margin-bottom: 13px; }
+  .form-row label { font-size: 12px; font-weight: 700; color: #c7d9f0; }
+  .input {
+    width: 100%; padding: 9px 12px; border-radius: 9px; border: 1px solid var(--card-border);
+    background: rgba(6, 10, 18, 0.85); color: #fff; font-size: 13px; outline: none;
+  }
+  .input:focus { border-color: var(--cyan); }
+  .input.mono { font-family: ui-monospace, Consolas, monospace; font-size: 14px; letter-spacing: 0.06em; color: var(--cyan); }
+  .swatches { display: flex; gap: 8px; }
+  .swatch { width: 26px; height: 26px; border-radius: 50%; border: 2px solid transparent; cursor: pointer; }
+  .swatch.active { border-color: #fff; transform: scale(1.1); }
+  .inline { display: flex; gap: 8px; align-items: center; }
+  .note { font-size: 11.5px; color: var(--muted); line-height: 1.45; }
+  .privacy-box {
+    margin-top: 12px; padding: 12px 14px; border-radius: 11px;
+    background: rgba(61, 232, 143, 0.07); border: 1px solid rgba(61, 232, 143, 0.25); font-size: 12px; color: #c6f9dc;
+  }
+  .footer { margin-top: 16px; display: flex; justify-content: space-between; font-size: 11px; color: var(--muted); padding: 0 4px; flex-wrap: wrap; gap: 6px; }
+  [hidden] { display: none !important; }
+  .toast {
+    position: fixed; right: 20px; bottom: 20px; padding: 9px 14px; border-radius: 10px;
+    background: rgba(14, 24, 38, 0.96); border: 1px solid rgba(56, 232, 255, 0.45);
+    color: #fff; font-size: 12.5px; font-weight: 700; box-shadow: 0 10px 30px rgba(0,0,0,0.5);
+    opacity: 0; pointer-events: none; transition: 0.2s;
+  }
+  .toast.show { opacity: 1; }
+</style>
+</head>
+<body>
+<div class="shell">
+  <header class="topbar">
+    <div class="brand">
+      <div class="logo">QS</div>
+      <div>
+        <h1>QuotaSync</h1>
+        <small>Shared Antigravity Monitor</small>
+      </div>
+    </div>
+
+    <nav class="nav-pills">
+      <button type="button" class="nav-btn active" data-tab="dashboard">Dashboard</button>
+      <button type="button" class="nav-btn" data-tab="history">History</button>
+      <button type="button" class="nav-btn" data-tab="pair">Pair &amp; Setup</button>
+    </nav>
+
+    <div class="top-actions">
+      <span class="pill" id="sync-pill"><span class="dot" id="sync-dot"></span><span id="sync-text">Starting...</span></span>
+      <span class="pill room-chip" id="copy-room-chip" title="Click to copy Room Code">—</span>
+      <button type="button" class="btn" id="btn-sync-now">Sync Now</button>
+    </div>
+  </header>
+
+  <div id="update-banner" class="banner ok" hidden></div>
+  <div id="pair-banner" class="banner" hidden></div>
+
+  <!-- DASHBOARD TAB -->
+  <section id="tab-dashboard">
+    <div class="grid-2">
+      <div class="card" id="card-gemini"></div>
+      <div class="card" id="card-3p"></div>
+    </div>
+
+    <div class="card section">
+      <div class="section-bar">
+        <h2>Who Used What</h2>
+        <div class="seg-tabs" id="win-tabs">
+          <button type="button" class="seg-btn active" data-win="gemini-5h">Gemini 5-Hour</button>
+          <button type="button" class="seg-btn" data-win="gemini-weekly">Gemini Weekly</button>
+          <button type="button" class="seg-btn" data-win="3p-5h">Partner 5-Hour</button>
+          <button type="button" class="seg-btn" data-win="3p-weekly">Partner Weekly</button>
+        </div>
+      </div>
+      <div class="member-grid" id="member-cards"></div>
+    </div>
+
+    <div class="card section">
+      <div class="section-bar">
+        <h2>Shared Activity Timeline (Gemini Cost-Weighted Usage)</h2>
+        <div class="seg-tabs" id="tl-tabs">
+          <button type="button" class="seg-btn active" data-tl="5h">Last 5 Hours</button>
+          <button type="button" class="seg-btn" data-tl="week">Last 7 Days</button>
+        </div>
+      </div>
+      <div class="chart-wrap" id="timeline-chart"></div>
+    </div>
+  </section>
+
+  <!-- HISTORY TAB -->
+  <section id="tab-history" hidden>
+    <div class="card section">
+      <div class="section-bar">
+        <div>
+          <h2>Daily PDF Reports</h2>
+          <span class="card-sub">Auto-saved locally every day under <code>%LOCALAPPDATA%\QuotaSync\reports</code>.</span>
+        </div>
+        <div class="inline">
+          <button type="button" class="btn" id="btn-gen-pdf">Generate Today's PDF</button>
+          <button type="button" class="btn btn-ghost" id="btn-open-reports">Open Folder</button>
+        </div>
+      </div>
+      <div id="reports-list" class="member-grid" style="margin-top:8px"></div>
+    </div>
+
+    <div class="card section">
+      <div class="section-bar">
+        <h2>Current &amp; Past Quota Windows</h2>
+        <span class="card-sub">Every reset window is saved locally so you can compare who used what last quota.</span>
+      </div>
+      <div style="overflow-x:auto">
+        <table id="history-table">
+          <thead><tr><th>Window</th><th>Reset Time</th><th>Total Used</th><th>Breakdown</th><th>Unattributed</th><th>Turns</th></tr></thead>
+          <tbody id="history-body"></tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+  <!-- PAIR & SETUP TAB -->
+  <section id="tab-pair" hidden>
+    <div class="grid-2">
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <div class="card-title">Your Profile</div>
+            <div class="card-sub">How you appear on your partner's screen</div>
+          </div>
+        </div>
+        <div class="form-row">
+          <label for="inp-name">Display Name</label>
+          <input class="input" id="inp-name" maxlength="24" placeholder="e.g. Ayush">
+        </div>
+        <div class="form-row">
+          <label>Accent Color</label>
+          <div class="swatches" id="color-swatches">
+            <button type="button" class="swatch" data-color="#38e8ff" style="background:#38e8ff"></button>
+            <button type="button" class="swatch" data-color="#ff6ec7" style="background:#ff6ec7"></button>
+            <button type="button" class="swatch" data-color="#a882ff" style="background:#a882ff"></button>
+            <button type="button" class="swatch" data-color="#3de88f" style="background:#3de88f"></button>
+            <button type="button" class="swatch" data-color="#ffaa42" style="background:#ffaa42"></button>
+          </div>
+        </div>
+        <div class="form-row">
+          <label for="inp-room">Secret Shared Room Code (E2E Encrypted)</label>
+          <div class="inline">
+            <input class="input mono" id="inp-room" placeholder="AGY-XXXX-XXXX-XXXX">
+            <button type="button" class="btn btn-ghost" id="btn-copy-room">Copy</button>
+          </div>
+          <div class="note">Give this exact Room Code + <strong>QuotaSync.exe</strong> to your girlfriend. Both PCs encrypt everything with this code before syncing over HTTPS.</div>
+        </div>
+        <div class="inline" style="margin-top:8px">
+          <button type="button" class="btn" id="btn-save-settings">Save &amp; Sync</button>
+          <button type="button" class="btn btn-ghost" id="btn-new-room">Generate New Code</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <div class="card-title">Antigravity CLI Status</div>
+            <div class="card-sub">Reads live 5-hour &amp; weekly limits via official <code>agy usage</code></div>
+          </div>
+        </div>
+        <div id="agy-box" class="note" style="margin-bottom:12px">Checking...</div>
+        <div class="inline">
+          <button type="button" class="btn btn-ghost" id="btn-install-agy">Install / Repair agy CLI</button>
+        </div>
+        <div class="note" id="install-msg" style="margin-top:8px"></div>
+
+        <div class="divider"></div>
+        <div class="note" id="surfaces-box" style="margin-bottom:10px"></div>
+        <div class="inline" style="justify-content:space-between;flex-wrap:wrap">
+          <span class="note" id="version-box">QuotaSync v1.1.0</span>
+          <div class="inline">
+            <button type="button" class="btn btn-ghost" id="btn-check-update">Check for Updates</button>
+            <button type="button" class="btn" id="btn-apply-update" hidden>Update &amp; Restart</button>
+          </div>
+        </div>
+        <div class="note" id="update-msg" style="margin-top:6px"></div>
+
+        <div class="privacy-box">
+          <strong>Private by design (Zero Chat Text):</strong><br>
+          QuotaSync only reads timestamps, model names, and token counts from your local Antigravity logs. Prompts, code, and replies are <strong>never</strong> read, stored, or transmitted. All sync payloads are end-to-end encrypted with your Room Code.
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <footer class="footer">
+    <span>End-to-end encrypted room sync &middot; Zero chat content ever leaves your PC</span>
+    <span id="footer-meta">QuotaSync v1.0</span>
+  </footer>
+</div>
+
+<div class="toast" id="toast"></div>
+
+<script>
+const $ = s => document.querySelector(s);
+let STATE = null;
+let ACTIVE_WIN = "gemini-5h";
+let ACTIVE_TL = "5h";
+let SELECTED_COLOR = "#38e8ff";
+
+function esc(s) {
+  return String(s ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+}
+function fmtTok(n) {
+  n = Number(n || 0);
+  if (n >= 1e6) return (n / 1e6).toFixed(2) + "M";
+  if (n >= 1e3) return (n / 1e3).toFixed(1) + "K";
+  return String(Math.round(n));
+}
+function fmtAgo(ts) {
+  if (!ts || ts <= 0) return "never";
+  const d = Math.max(0, Math.floor(Date.now() / 1000 - ts));
+  if (d < 60) return `${d}s ago`;
+  if (d < 3600) return `${Math.floor(d / 60)}m ago`;
+  if (d < 86400) return `${Math.floor(d / 3600)}h ago`;
+  return `${Math.floor(d / 86400)}d ago`;
+}
+function fmtCountdown(resetTs) {
+  if (!resetTs) return "No window running";
+  const sec = Math.max(0, Math.floor(resetTs - Date.now() / 1000));
+  if (sec <= 0) return "Resetting soon";
+  const d = Math.floor(sec / 86400);
+  const h = Math.floor((sec % 86400) / 3600);
+  const m = Math.floor((sec % 3600) / 60);
+  if (d > 0) return `Resets in ${d}d ${h}h`;
+  return `Resets in ${h}h ${m}m`;
+}
+function fmtLocalTime(ts) {
+  if (!ts) return "—";
+  return new Date(ts * 1000).toLocaleString([], { weekday: "short", month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
+}
+function toast(msg) {
+  const el = $("#toast");
+  el.textContent = msg;
+  el.classList.add("show");
+  clearTimeout(toast._t);
+  toast._t = setTimeout(() => el.classList.remove("show"), 2200);
+}
+
+function renderSplitBar(win) {
+  if (!win || !win.available) {
+    return `<div class="split-bar"></div><div class="bar-legend"><span class="note">Waiting for first quota check...</span></div>`;
+  }
+  const segs = [];
+  const legend = [];
+  for (const m of (win.members || [])) {
+    if (m.used_pct > 0.05) {
+      segs.push(`<div class="seg" style="width:${Math.min(100, m.used_pct)}%;background:${esc(m.color)}" title="${esc(m.name)}: ${m.used_pct.toFixed(1)}%"></div>`);
+    }
+    legend.push(`<span class="leg-item"><span class="leg-dot" style="background:${esc(m.color)}"></span>${esc(m.name)}: <strong>${m.used_pct.toFixed(1)}%</strong></span>`);
+  }
+  if (win.unattributed_pct > 0.05) {
+    segs.push(`<div class="seg seg-unattr" style="width:${Math.min(100, win.unattributed_pct)}%" title="Unsynced / Other: ${win.unattributed_pct.toFixed(1)}%"></div>`);
+    legend.push(`<span class="leg-item"><span class="leg-dot" style="background:rgba(148,163,184,0.65)"></span>Other / Unsynced: <strong>${win.unattributed_pct.toFixed(1)}%</strong></span>`);
+  }
+  return `<div class="split-bar">${segs.join("")}</div><div class="bar-legend">${legend.join("")}</div>`;
+}
+
+function renderPoolCard(el, title, subtitle, accent, w5, ww) {
+  const rem5 = w5?.available ? `${w5.remaining_pct.toFixed(1)}%` : "—";
+  const remW = ww?.available ? `${ww.remaining_pct.toFixed(1)}%` : "—";
+  el.innerHTML = `
+    <div class="card-head">
+      <div>
+        <div class="card-title"><span class="star" style="background:${accent};box-shadow:0 0 10px ${accent}"></span>${esc(title)}</div>
+        <div class="card-sub">${esc(subtitle)}</div>
+      </div>
+      <span class="card-sub">${w5?.last_checked ? "Checked " + fmtAgo(w5.last_checked) : ""}</span>
+    </div>
+    <div class="big-pct" style="color:${accent}">${rem5}<small>remaining (5-hour)</small></div>
+    <div class="meta-row">
+      <strong>${w5?.available ? fmtCountdown(w5.reset_ts) : "Waiting for data"}</strong>
+      <span>${w5?.reset_ts ? fmtLocalTime(w5.reset_ts) : ""}</span>
+    </div>
+    ${renderSplitBar(w5)}
+    <div class="divider"></div>
+    <div class="mini-head">
+      <span>Weekly Pool: <strong style="color:#fff">${remW} left</strong></span>
+      <span class="card-sub">${ww?.available ? fmtCountdown(ww.reset_ts) : "—"}</span>
+    </div>
+    ${renderSplitBar(ww)}
+  `;
+}
+
+function renderMembers() {
+  const win = STATE?.windows?.[ACTIVE_WIN];
+  const box = $("#member-cards");
+  if (!win || !win.available) {
+    box.innerHTML = `<div class="note">No quota snapshot yet. Click <strong>Sync Now</strong> once <code>agy</code> CLI is installed.</div>`;
+    return;
+  }
+  const cards = (win.members || []).map(m => {
+    const models = (m.top_models || []).map(t => `<span class="tag">${esc(t)}</span>`).join("");
+    return `
+      <div class="m-card">
+        <div class="m-accent" style="background:${esc(m.color)}"></div>
+        <div class="m-top">
+          <div class="m-name">
+            <span class="leg-dot" style="background:${esc(m.color)};box-shadow:0 0 8px ${esc(m.color)}"></span>
+            ${esc(m.name)}
+            ${m.is_local ? `<span class="m-badge">This PC</span>` : `<span class="m-badge">Partner</span>`}
+          </div>
+          <span class="card-sub">${m.last_active ? "Active " + fmtAgo(m.last_active) : "No turns yet"}</span>
+        </div>
+        <div class="m-pct" style="color:${esc(m.color)}">${m.used_pct.toFixed(1)}%<small>of quota (${m.share_pct.toFixed(0)}% of used)</small></div>
+        <div class="m-stats">
+          <div class="m-stat"><small>Turns</small><strong>${m.turns}</strong></div>
+          <div class="m-stat"><small>In / Cache</small><strong>${fmtTok(m.input_tokens)} / ${fmtTok(m.cache_tokens)}</strong></div>
+          <div class="m-stat"><small>Output</small><strong>${fmtTok(m.output_tokens)}</strong></div>
+        </div>
+        ${models ? `<div class="m-models">${models}</div>` : ""}
+      </div>
+    `;
+  });
+  if (win.unattributed_pct > 0.1) {
+    cards.push(`
+      <div class="m-card">
+        <div class="m-accent" style="background:rgba(148,163,184,0.65)"></div>
+        <div class="m-top">
+          <div class="m-name"><span class="leg-dot" style="background:rgba(148,163,184,0.75)"></span>Unsynced / Other</div>
+          <span class="m-badge">Reconciles on sync</span>
+        </div>
+        <div class="m-pct" style="color:#cbd5e1">${win.unattributed_pct.toFixed(1)}%<small>of quota</small></div>
+        <div class="note" style="margin-top:8px">Usage that happened before your partner's PC synced or on another device without QuotaSync.</div>
+      </div>
+    `);
+  }
+  box.innerHTML = cards.join("");
+}
+
+function renderTimeline() {
+  const tl = ACTIVE_TL === "5h" ? STATE?.timeline_5h : STATE?.timeline_week;
+  const wrap = $("#timeline-chart");
+  if (!tl || !tl.slots?.length) {
+    wrap.innerHTML = `<div class="note">No activity recorded yet.</div>`;
+    return;
+  }
+  const n = tl.slots.length;
+  const members = tl.members || [];
+  const totals = tl.slots.map((_, i) => members.reduce((acc, m) => acc + (m.values[i] || 0), 0));
+  const maxV = Math.max(1, ...totals);
+  const W = 980, H = 165, padL = 10, padR = 10, padT = 12, padB = 26;
+  const chartW = W - padL - padR, chartH = H - padT - padB;
+  const bw = Math.max(4, chartW / n - 3);
+  let bars = "";
+  let labels = "";
+  for (let i = 0; i < n; i++) {
+    const x = padL + i * (chartW / n);
+    let yCursor = padT + chartH;
+    for (const m of members) {
+      const val = m.values[i] || 0;
+      if (val <= 0) continue;
+      const h = Math.max(2, (val / maxV) * chartH);
+      yCursor -= h;
+      bars += `<rect x="${x.toFixed(1)}" y="${yCursor.toFixed(1)}" width="${bw.toFixed(1)}" height="${h.toFixed(1)}" rx="2.5" fill="${esc(m.color)}"><title>${esc(m.name)} @ ${fmtLocalTime(tl.slots[i])}: ${Math.round(val).toLocaleString()} weighted units</title></rect>`;
+    }
+    const stride = n > 20 ? 4 : 3;
+    if (i % stride === 0 || i === n - 1) {
+      const d = new Date(tl.slots[i] * 1000);
+      const lbl = ACTIVE_TL === "5h"
+        ? d.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })
+        : d.toLocaleDateString([], { weekday: "short", hour: "numeric" });
+      labels += `<text x="${(x + bw / 2).toFixed(1)}" y="${H - 6}" text-anchor="middle" fill="#8ea4c4" font-size="10">${esc(lbl)}</text>`;
+    }
+  }
+  const legend = members.map(m => `<span class="leg-item"><span class="leg-dot" style="background:${esc(m.color)}"></span>${esc(m.name)}</span>`).join("");
+  wrap.innerHTML = `
+    <svg class="chart" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none">
+      <line x1="${padL}" y1="${padT + chartH}" x2="${W - padR}" y2="${padT + chartH}" stroke="rgba(255,255,255,0.12)" stroke-width="1"/>
+      ${bars}${labels}
+    </svg>
+    <div class="bar-legend" style="margin-top:4px">${legend}</div>
+  `;
+}
+
+function renderReports() {
+  const list = STATE?.reports_list || [];
+  const box = $("#reports-list");
+  if (!box) return;
+  if (!list.length) {
+    box.innerHTML = `<div class="note">No PDF reports saved yet. Click <strong>Generate Today's PDF</strong> above!</div>`;
+    return;
+  }
+  box.innerHTML = list.slice(0, 12).map(r => `
+    <div class="m-card" style="padding:11px 14px;display:flex;justify-content:space-between;align-items:center;gap:10px">
+      <div>
+        <strong style="font-size:13.5px">${esc(r.date)}</strong>
+        <div class="card-sub">${esc(r.filename)} &middot; ${r.size_kb} KB</div>
+      </div>
+      <a class="btn btn-ghost" style="text-decoration:none;padding:5px 10px;font-size:11.5px" href="/api/report/download?file=${encodeURIComponent(r.filename)}" target="_blank">Open PDF</a>
+    </div>
+  `).join("");
+}
+
+function renderHistory() {
+  renderReports();
+  const rows = STATE?.history || [];
+  const tbody = $("#history-body");
+  if (!rows.length) {
+    tbody.innerHTML = `<tr><td colspan="6" class="note">No recorded windows yet.</td></tr>`;
+    return;
+  }
+  const labelMap = {
+    "gemini-5h": "Gemini 5-Hour",
+    "gemini-weekly": "Gemini Weekly",
+    "3p-5h": "Partner 5-Hour",
+    "3p-weekly": "Partner Weekly",
+  };
+  tbody.innerHTML = rows.map(w => {
+    const parts = (w.members || []).map(m => `<span style="color:${esc(m.color)};font-weight:700">${esc(m.name)} ${m.used_pct.toFixed(1)}%</span>`).join(" &middot; ");
+    const totTurns = (w.members || []).reduce((a, m) => a + (m.turns || 0), 0);
+    return `
+      <tr>
+        <td><strong>${esc(labelMap[w.bucket_id] || w.bucket_id)}</strong></td>
+        <td>${fmtLocalTime(w.reset_ts)}</td>
+        <td><strong>${w.used_pct.toFixed(1)}%</strong></td>
+        <td>${parts || "—"}</td>
+        <td>${w.unattributed_pct.toFixed(1)}%</td>
+        <td>${totTurns}</td>
+      </tr>
+    `;
+  }).join("");
+}
+
+function renderSettingsOnce(s) {
+  if (!$("#inp-name").dataset.loaded) {
+    $("#inp-name").value = s.member_name || "";
+    $("#inp-room").value = s.room_code || "";
+    SELECTED_COLOR = s.member_color || "#38e8ff";
+    $("#inp-name").dataset.loaded = "1";
+  }
+  document.querySelectorAll("#color-swatches .swatch").forEach(btn => {
+    btn.classList.toggle("active", btn.dataset.color === SELECTED_COLOR);
+  });
+}
+
+function renderAll(st) {
+  STATE = st;
+  const sync = st.sync_status || {};
+  const agy = st.agy_status || {};
+  const upd = st.update_status || {};
+  const devs = st.devices || [];
+
+  const updBanner = $("#update-banner");
+  if (upd.update_available) {
+    updBanner.hidden = false;
+    updBanner.innerHTML = `<span><strong>Update ${esc(upd.latest_version)} available!</strong> You're on v${esc(st.app_version || "1.1.0")}. ${upd.status_msg ? esc(upd.status_msg) : "Click to download, swap & restart automatically."}</span><button type="button" class="btn" id="btn-banner-update" ${upd.applying ? "disabled" : ""}>${upd.applying ? "Updating..." : "Update & Restart"}</button>`;
+    const bb = updBanner.querySelector("#btn-banner-update");
+    if (bb) bb.addEventListener("click", triggerApplyUpdate);
+  } else {
+    updBanner.hidden = true;
+  }
+
+  const dot = $("#sync-dot");
+  dot.className = "dot" + (sync.state === "error" ? " err" : (devs.length < 2 ? " warn" : ""));
+  $("#sync-text").textContent = sync.last_sync
+    ? `${devs.length} device${devs.length === 1 ? "" : "s"} · Synced ${fmtAgo(sync.last_sync)}`
+    : "Connecting...";
+  $("#copy-room-chip").textContent = st.settings?.room_code || "—";
+
+  const banner = $("#pair-banner");
+  if (devs.length < 2) {
+    banner.hidden = false;
+    banner.className = "banner";
+    banner.innerHTML = `<span><strong>Only 1 PC paired yet.</strong> Send <code>QuotaSync.exe</code> + Room Code <strong>${esc(st.settings?.room_code)}</strong> to your girlfriend so both PCs split every quota automatically!</span><button type="button" class="btn btn-ghost" onclick="copyRoom()">Copy Code</button>`;
+  } else if (sync.last_error) {
+    banner.hidden = false;
+    banner.className = "banner";
+    banner.innerHTML = `<span><strong>Sync note:</strong> ${esc(sync.last_error)}</span>`;
+  } else {
+    banner.hidden = true;
+  }
+
+  renderPoolCard($("#card-gemini"), "Gemini Models", "Neon, Carbon, Helium, Hydrogen", "#38e8ff", st.windows["gemini-5h"], st.windows["gemini-weekly"]);
+  renderPoolCard($("#card-3p"), "Partner Models", "Claude & GPT via Google", "#a882ff", st.windows["3p-5h"], st.windows["3p-weekly"]);
+  renderMembers();
+  renderTimeline();
+  renderHistory();
+  renderSettingsOnce(st.settings || {});
+
+  $("#agy-box").innerHTML = agy.ok
+    ? `<span style="color:#3de88f;font-weight:700">Connected</span> &middot; <code>${esc(agy.agy_path)}</code><br>Last quota read: ${fmtAgo(agy.last_check)}`
+    : `<span style="color:#ffaa42;font-weight:700">Not connected</span> &middot; ${esc(agy.error || "agy CLI not found")}<br>If your partner's PC doesn't have <code>agy</code>, she still sees live quota synced from your PC!`;
+  $("#install-msg").textContent = sync.install_msg || "";
+  $("#btn-install-agy").disabled = Boolean(sync.installing_agy);
+
+  const surfs = st.surfaces_detected || [];
+  $("#surfaces-box").innerHTML = `<strong>Tracked Surfaces:</strong> ${surfs.length ? surfs.map(s => `<span class="tag">${esc(s)}</span>`).join(" ") : "Scanning ~/.gemini/*/brain..."}`;
+  $("#version-box").innerHTML = `<strong>v${esc(st.app_version || "1.1.0")}</strong> &middot; ${esc(st.github_repo || "zodiaczeen/QuotaSync")}`;
+  $("#btn-apply-update").hidden = !upd.update_available;
+  $("#btn-apply-update").disabled = Boolean(upd.applying);
+  $("#update-msg").textContent = upd.status_msg || (upd.ok && !upd.update_available && upd.latest_version ? `Up to date (${upd.latest_version})` : (upd.error ? `Update check: ${upd.error}` : ""));
+  $("#footer-meta").textContent = `QuotaSync v${st.app_version || "1.1.0"}`;
+}
+
+async function fetchState() {
+  try {
+    const r = await fetch("/api/state", { cache: "no-store" });
+    if (r.ok) renderAll(await r.json());
+  } catch (e) {}
+}
+
+async function copyRoom() {
+  const code = STATE?.settings?.room_code || "";
+  if (!code) return;
+  try {
+    await navigator.clipboard.writeText(code);
+    toast("Copied Room Code: " + code);
+  } catch {
+    toast(code);
+  }
+}
+
+document.querySelectorAll(".nav-btn").forEach(btn => {
+  btn.addEventListener("click", () => {
+    document.querySelectorAll(".nav-btn").forEach(b => b.classList.toggle("active", b === btn));
+    const t = btn.dataset.tab;
+    $("#tab-dashboard").hidden = t !== "dashboard";
+    $("#tab-history").hidden = t !== "history";
+    $("#tab-pair").hidden = t !== "pair";
+  });
+});
+
+$("#win-tabs").addEventListener("click", e => {
+  const b = e.target.closest("[data-win]");
+  if (!b) return;
+  ACTIVE_WIN = b.dataset.win;
+  document.querySelectorAll("#win-tabs .seg-btn").forEach(x => x.classList.toggle("active", x === b));
+  renderMembers();
+});
+
+$("#tl-tabs").addEventListener("click", e => {
+  const b = e.target.closest("[data-tl]");
+  if (!b) return;
+  ACTIVE_TL = b.dataset.tl;
+  document.querySelectorAll("#tl-tabs .seg-btn").forEach(x => x.classList.toggle("active", x === b));
+  renderTimeline();
+});
+
+$("#color-swatches").addEventListener("click", e => {
+  const b = e.target.closest(".swatch");
+  if (!b) return;
+  SELECTED_COLOR = b.dataset.color;
+  document.querySelectorAll("#color-swatches .swatch").forEach(x => x.classList.toggle("active", x === b));
+});
+
+$("#copy-room-chip").addEventListener("click", copyRoom);
+$("#btn-copy-room").addEventListener("click", copyRoom);
+
+$("#btn-sync-now").addEventListener("click", async () => {
+  const btn = $("#btn-sync-now");
+  btn.disabled = true; btn.textContent = "Syncing...";
+  try {
+    const r = await fetch("/api/sync", { method: "POST" });
+    if (r.ok) { renderAll(await r.json()); toast("Synced!"); }
+  } finally {
+    btn.disabled = false; btn.textContent = "Sync Now";
+  }
+});
+
+$("#btn-save-settings").addEventListener("click", async () => {
+  const body = {
+    member_name: $("#inp-name").value.trim(),
+    member_color: SELECTED_COLOR,
+    room_code: $("#inp-room").value.trim(),
+  };
+  const r = await fetch("/api/settings", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+  if (r.ok) {
+    const st = await r.json();
+    $("#inp-room").value = st.settings.room_code;
+    renderAll(st);
+    toast("Saved & syncing!");
+  }
+});
+
+$("#btn-new-room").addEventListener("click", async () => {
+  const r = await fetch("/api/new-room", { method: "POST" });
+  if (r.ok) {
+    const st = await r.json();
+    $("#inp-room").value = st.settings.room_code;
+    renderAll(st);
+    toast("New Room Code created!");
+  }
+});
+
+async function triggerApplyUpdate() {
+  const r = await fetch("/api/update/apply", { method: "POST" });
+  const j = await r.json().catch(() => ({}));
+  if (r.ok && j.ok) toast("Downloading update — app will restart shortly!");
+  else toast(j.error || "Update failed");
+  fetchState();
+}
+
+$("#btn-install-agy").addEventListener("click", async () => {
+  const r = await fetch("/api/install-agy", { method: "POST" });
+  if (r.ok) { renderAll(await r.json()); toast("Installing agy CLI..."); }
+});
+
+$("#btn-gen-pdf").addEventListener("click", async () => {
+  const btn = $("#btn-gen-pdf");
+  btn.disabled = true; btn.textContent = "Generating...";
+  try {
+    const r = await fetch("/api/report/generate", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
+    const j = await r.json().catch(() => ({}));
+    if (r.ok && j.ok) {
+      toast("Saved " + j.filename);
+      await fetchState();
+    } else {
+      toast(j.error || "PDF failed");
+    }
+  } finally {
+    btn.disabled = false; btn.textContent = "Generate Today's PDF";
+  }
+});
+
+$("#btn-open-reports").addEventListener("click", async () => {
+  await fetch("/api/report/open-folder", { method: "POST" });
+});
+
+$("#btn-check-update").addEventListener("click", async () => {
+  const btn = $("#btn-check-update");
+  btn.disabled = true; btn.textContent = "Checking...";
+  try {
+    const r = await fetch("/api/update/check", { method: "POST" });
+    if (r.ok) {
+      const st = await r.json();
+      renderAll(st);
+      toast(st.update_status?.update_available ? `Update ${st.update_status.latest_version} found!` : "You're up to date!");
+    }
+  } finally {
+    btn.disabled = false; btn.textContent = "Check for Updates";
+  }
+});
+
+$("#btn-apply-update").addEventListener("click", triggerApplyUpdate);
+
+fetchState();
+setInterval(fetchState, 6000);
+</script>
+</body>
+</html>

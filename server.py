@@ -1,0 +1,408 @@
+"""Background sync engine and local HTTP API server for QuotaSync."""
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import threading
+import time
+from datetime import datetime, timedelta
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+from urllib.parse import parse_qs, urlparse
+
+from attribution import QuotaStore
+from collector import discover_brain_dirs, fetch_agy_quota, find_agy_binary, scan_local_transcripts
+from crypto_sync import RoomSyncClient, generate_room_code
+from pdf_report import REPORT_NAME_RE, generate_daily_pdf, list_saved_reports, reports_dir
+from updater import check_github_update, download_and_apply_update
+from version import APP_VERSION, GITHUB_REPO
+
+
+def resolve_ui_path() -> Path:
+    base = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
+    return base / "ui" / "index.html"
+
+
+class SyncEngine:
+    """Thread-safe coordinator polling local transcripts, official agy usage, E2E relay, daily PDFs & updates."""
+
+    def __init__(self, store: QuotaStore):
+        self.store = store
+        self.lock = threading.Lock()
+        self.stop_event = threading.Event()
+        self.sync_status: dict[str, Any] = {
+            "state": "starting",
+            "last_sync": 0.0,
+            "last_push": 0.0,
+            "last_error": "",
+            "messages_seen": 0,
+            "installing_agy": False,
+            "install_msg": "",
+        }
+        self.agy_status: dict[str, Any] = {
+            "ok": False,
+            "agy_path": find_agy_binary(store.get_cfg("agy_path", "")) or "",
+            "last_check": 0.0,
+            "error": "",
+        }
+        self.update_status: dict[str, Any] = {
+            "ok": False,
+            "update_available": False,
+            "current_version": APP_VERSION,
+            "latest_version": "",
+            "release_notes": "",
+            "download_url": "",
+            "html_url": f"https://github.com/{GITHUB_REPO}/releases",
+            "checked_at": 0.0,
+            "applying": False,
+            "status_msg": "",
+            "error": "",
+        }
+        self._last_scan = 0.0
+        self._last_agy = 0.0
+        self._last_sync = 0.0
+        self._last_update_check = 0.0
+        self._last_pdf_gen = 0.0
+        self._last_report_date = ""
+        self._dirty_push = True
+        self._thread: threading.Thread | None = None
+
+    def start(self) -> None:
+        if self._thread is not None and self._thread.is_alive():
+            return
+        self._thread = threading.Thread(target=self._loop, name="QuotaSyncEngine", daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        self.stop_event.set()
+        if self._thread is not None:
+            self._thread.join(timeout=3.0)
+
+    def _maybe_auto_pdf(self, force: bool = False) -> None:
+        now_dt = datetime.now().astimezone()
+        today = now_dt.strftime("%Y-%m-%d")
+        now = time.time()
+
+        # Finalize yesterday's PDF cleanly on midnight rollover
+        if self._last_report_date and self._last_report_date != today:
+            prev_day = (now_dt - timedelta(days=1)).strftime("%Y-%m-%d")
+            try:
+                with self.lock:
+                    generate_daily_pdf(self.store, prev_day)
+            except Exception:
+                pass
+
+        today_pdf = reports_dir() / f"QuotaSync_{today}.pdf"
+        if force or not today_pdf.is_file() or (now - self._last_pdf_gen >= 600.0):
+            try:
+                with self.lock:
+                    generate_daily_pdf(self.store, today)
+                self._last_pdf_gen = now
+                self._last_report_date = today
+            except Exception:
+                pass
+
+    def _check_update(self) -> dict[str, Any]:
+        res = check_github_update(GITHUB_REPO, APP_VERSION)
+        with self.lock:
+            self._last_update_check = time.time()
+            applying = self.update_status.get("applying", False)
+            status_msg = self.update_status.get("status_msg", "")
+            self.update_status = {**res, "applying": applying, "status_msg": status_msg}
+            return dict(self.update_status)
+
+    def _loop(self) -> None:
+        self.sync_now(force_push=True)
+        self._maybe_auto_pdf(force=True)
+        # Check GitHub releases once shortly after startup
+        threading.Thread(target=self._check_update, daemon=True).start()
+        while not self.stop_event.is_set():
+            now = time.time()
+            try:
+                if now - self._last_scan >= 10.0:
+                    self._scan_transcripts()
+                if now - self._last_agy >= 60.0:
+                    self._poll_agy()
+                if now - self._last_sync >= 45.0:
+                    self._room_sync(force_push=self._dirty_push and (now - float(self.sync_status["last_push"]) >= 30.0))
+                if now - self._last_pdf_gen >= 600.0:
+                    self._maybe_auto_pdf(force=False)
+                if now - self._last_update_check >= 1800.0:
+                    self._check_update()
+            except Exception as exc:
+                with self.lock:
+                    self.sync_status["last_error"] = str(exc)[:200]
+            self.stop_event.wait(2.0)
+
+    def _scan_transcripts(self) -> int:
+        with self.lock:
+            offsets = self.store.load_file_offsets()
+        new_turns, updated_offsets = scan_local_transcripts(offsets)
+        with self.lock:
+            self.store.save_file_offsets(updated_offsets)
+            inserted = self.store.record_local_turns(new_turns)
+            self._last_scan = time.time()
+            if inserted > 0:
+                self._dirty_push = True
+        return inserted
+
+    def _poll_agy(self) -> bool:
+        custom_path = self.store.get_cfg("agy_path", "")
+        res = fetch_agy_quota(custom_path)
+        now = time.time()
+        with self.lock:
+            self._last_agy = now
+            self.agy_status["last_check"] = now
+            self.agy_status["agy_path"] = res.get("agy_path") or find_agy_binary(custom_path) or ""
+            if res.get("ok"):
+                self.agy_status["ok"] = True
+                self.agy_status["error"] = ""
+                self.store.record_quota_snapshot(
+                    res["captured_at"],
+                    res["buckets"],
+                    source_device=self.store.get_cfg("device_id"),
+                )
+                self._dirty_push = True
+                return True
+            self.agy_status["ok"] = False
+            self.agy_status["error"] = res.get("message") or res.get("error") or "Unknown error"
+            return False
+
+    def _room_sync(self, force_push: bool = False) -> None:
+        settings = self.store.get_settings()
+        room = settings["room_code"]
+        relay = settings["relay_url"]
+        client = RoomSyncClient(relay)
+        now = time.time()
+        err = ""
+
+        if force_push or self._dirty_push:
+            with self.lock:
+                payload = self.store.build_sync_payload()
+            try:
+                client.push_state(room, payload)
+                with self.lock:
+                    self.sync_status["last_push"] = time.time()
+                    self._dirty_push = False
+            except Exception as exc:
+                err = f"Push: {str(exc)[:140]}"
+
+        try:
+            msgs = client.pull_messages(room, since="all")
+            with self.lock:
+                for m in msgs:
+                    self.store.merge_remote_payload(m)
+                self.sync_status["messages_seen"] = len(msgs)
+        except Exception as exc:
+            err = (err + " | " if err else "") + f"Pull: {str(exc)[:140]}"
+
+        with self.lock:
+            self._last_sync = now
+            self.sync_status["last_sync"] = time.time()
+            self.sync_status["last_error"] = err
+            self.sync_status["state"] = "error" if err else "ok"
+
+    def sync_now(self, force_push: bool = True) -> dict[str, Any]:
+        with self.lock:
+            self.sync_status["state"] = "syncing"
+        self._scan_transcripts()
+        self._poll_agy()
+        self._room_sync(force_push=force_push)
+        return self.get_state()
+
+    def get_state(self) -> dict[str, Any]:
+        surfaces = [label for label, _ in discover_brain_dirs()]
+        saved_pdfs = list_saved_reports()
+        with self.lock:
+            return self.store.dashboard_state(
+                dict(self.sync_status),
+                dict(self.agy_status),
+                surfaces_detected=surfaces,
+                reports_list=saved_pdfs,
+                update_status=dict(self.update_status),
+            )
+
+    def install_agy_async(self) -> None:
+        with self.lock:
+            if self.sync_status.get("installing_agy"):
+                return
+            self.sync_status["installing_agy"] = True
+            self.sync_status["install_msg"] = "Installing official Antigravity CLI..."
+
+        def _worker() -> None:
+            creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            try:
+                proc = subprocess.run(
+                    [
+                        "powershell.exe",
+                        "-NoProfile",
+                        "-ExecutionPolicy",
+                        "Bypass",
+                        "-Command",
+                        "irm https://antigravity.google/cli/install.ps1 | iex",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=240,
+                    creationflags=creationflags,
+                )
+                msg = "Installed successfully! Refreshing quota..." if proc.returncode == 0 else (proc.stderr or proc.stdout or "Install failed")[-220:]
+            except Exception as exc:
+                msg = f"Install error: {exc}"
+            with self.lock:
+                self.sync_status["installing_agy"] = False
+                self.sync_status["install_msg"] = msg
+            if find_agy_binary():
+                self._poll_agy()
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def apply_update_async(self, on_shutdown) -> dict[str, Any]:
+        with self.lock:
+            dl_url = str(self.update_status.get("download_url") or "")
+            if self.update_status.get("applying"):
+                return {"ok": True, "msg": "Already updating..."}
+            if not dl_url:
+                return {"ok": False, "error": "No update download URL available. Check for updates first."}
+            self.update_status["applying"] = True
+            self.update_status["status_msg"] = "Starting download..."
+
+        def _progress(msg: str) -> None:
+            with self.lock:
+                self.update_status["status_msg"] = msg
+
+        def _worker() -> None:
+            res = download_and_apply_update(dl_url, on_shutdown=on_shutdown, progress_cb=_progress)
+            if not res.get("ok"):
+                with self.lock:
+                    self.update_status["applying"] = False
+                    self.update_status["status_msg"] = res.get("error") or "Update failed."
+
+        threading.Thread(target=_worker, daemon=True).start()
+        return {"ok": True, "msg": "Downloading update..."}
+
+
+def make_server(engine: SyncEngine, port: int = 0, on_shutdown=None) -> ThreadingHTTPServer:
+    ui_file = resolve_ui_path()
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args) -> None:
+            return
+
+        def _send_json(self, obj: Any, status: int = 200) -> None:
+            raw = json.dumps(obj).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def _read_json(self) -> dict[str, Any]:
+            length = int(self.headers.get("Content-Length") or "0")
+            if length <= 0:
+                return {}
+            return json.loads(self.rfile.read(length).decode("utf-8"))
+
+        def do_GET(self) -> None:
+            parsed = urlparse(self.path)
+            path = parsed.path
+            if path in ("/", "/index.html"):
+                raw = ui_file.read_bytes()
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+                return
+            if path == "/api/state":
+                self._send_json(engine.get_state())
+                return
+            if path == "/api/report/download":
+                qs = parse_qs(parsed.query)
+                fname = (qs.get("file") or [""])[0]
+                if not REPORT_NAME_RE.match(fname):
+                    self.send_error(400)
+                    return
+                fp = reports_dir() / fname
+                if not fp.is_file():
+                    self.send_error(404)
+                    return
+                raw = fp.read_bytes()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/pdf")
+                self.send_header("Content-Disposition", f'inline; filename="{fname}"')
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+                return
+            self.send_error(404)
+
+        def do_POST(self) -> None:
+            path = urlparse(self.path).path
+            try:
+                if path == "/api/sync":
+                    self._send_json(engine.sync_now(force_push=True))
+                    return
+                if path == "/api/settings":
+                    body = self._read_json()
+                    with engine.lock:
+                        engine.store.update_settings(body)
+                        engine._dirty_push = True
+                    threading.Thread(target=engine.sync_now, kwargs={"force_push": True}, daemon=True).start()
+                    self._send_json(engine.get_state())
+                    return
+                if path == "/api/new-room":
+                    new_code = generate_room_code()
+                    with engine.lock:
+                        engine.store.set_cfg("room_code", new_code)
+                        engine._dirty_push = True
+                    threading.Thread(target=engine.sync_now, kwargs={"force_push": True}, daemon=True).start()
+                    self._send_json(engine.get_state())
+                    return
+                if path == "/api/install-agy":
+                    engine.install_agy_async()
+                    self._send_json(engine.get_state())
+                    return
+                if path == "/api/report/generate":
+                    body = self._read_json()
+                    date_str = body.get("date") or None
+                    with engine.lock:
+                        pdf_path = generate_daily_pdf(engine.store, date_str)
+                    self._send_json({
+                        "ok": True,
+                        "filename": pdf_path.name,
+                        "path": str(pdf_path),
+                        "reports": list_saved_reports(),
+                    })
+                    return
+                if path == "/api/report/open-folder":
+                    rdir = reports_dir()
+                    try:
+                        os.startfile(str(rdir))  # type: ignore[attr-defined]
+                    except Exception:
+                        subprocess.Popen(["explorer.exe", str(rdir)])
+                    self._send_json({"ok": True, "path": str(rdir)})
+                    return
+                if path == "/api/update/check":
+                    engine._check_update()
+                    self._send_json(engine.get_state())
+                    return
+                if path == "/api/update/apply":
+                    res = engine.apply_update_async(on_shutdown or (lambda: None))
+                    self._send_json(res, status=200 if res.get("ok") else 400)
+                    return
+                if path == "/api/shutdown":
+                    self._send_json({"ok": True})
+                    if on_shutdown:
+                        threading.Thread(target=on_shutdown, daemon=True).start()
+                    return
+                self.send_error(404)
+            except Exception as exc:
+                self._send_json({"error": str(exc)}, status=400)
+
+    return ThreadingHTTPServer(("127.0.0.1", port), Handler)
