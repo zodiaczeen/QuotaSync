@@ -17,7 +17,7 @@ from attribution import QuotaStore
 from collector import discover_brain_dirs, fetch_agy_quota, find_agy_binary, scan_local_transcripts
 from crypto_sync import RoomSyncClient, generate_room_code
 from pdf_report import REPORT_NAME_RE, generate_daily_pdf, list_saved_reports, reports_dir
-from updater import check_github_update, download_and_apply_update
+from updater import check_github_update, download_and_apply_update, is_newer
 from version import APP_VERSION, GITHUB_REPO
 
 
@@ -57,6 +57,7 @@ class SyncEngine:
             "download_url": "",
             "html_url": f"https://github.com/{GITHUB_REPO}/releases",
             "checked_at": 0.0,
+            "auto_update_at": 0.0,
             "applying": False,
             "status_msg": "",
             "error": "",
@@ -68,7 +69,38 @@ class SyncEngine:
         self._last_pdf_gen = 0.0
         self._last_report_date = ""
         self._dirty_push = True
+        self._on_shutdown = None
+        self._cancelled_version = ""
         self._thread: threading.Thread | None = None
+
+    def set_shutdown_callback(self, cb) -> None:
+        self._on_shutdown = cb
+
+    def cancel_auto_update(self) -> dict[str, Any]:
+        with self.lock:
+            self._cancelled_version = str(self.update_status.get("latest_version") or "")
+            self.update_status["auto_update_at"] = 0.0
+            self.update_status["status_msg"] = "Auto-update paused for this release. Click Update & Restart anytime."
+            return dict(self.update_status)
+
+    def _maybe_schedule_auto_update(self) -> None:
+        with self.lock:
+            if not self.update_status.get("update_available"):
+                return
+            if self.update_status.get("applying"):
+                return
+            if self.store.get_cfg("auto_update", "1") != "1":
+                return
+            if not getattr(sys, "frozen", False):
+                return
+            if self._on_shutdown is None:
+                return
+            latest = str(self.update_status.get("latest_version") or "")
+            if not latest or latest == self._cancelled_version:
+                return
+            if float(self.update_status.get("auto_update_at") or 0.0) <= 0.0:
+                self.update_status["auto_update_at"] = time.time() + 8.0
+                self.update_status["status_msg"] = f"Auto-updating to {latest} in 8s..."
 
     def start(self) -> None:
         if self._thread is not None and self._thread.is_alive():
@@ -110,8 +142,19 @@ class SyncEngine:
         with self.lock:
             self._last_update_check = time.time()
             applying = self.update_status.get("applying", False)
-            status_msg = self.update_status.get("status_msg", "")
-            self.update_status = {**res, "applying": applying, "status_msg": status_msg}
+            prev_latest = str(self.update_status.get("latest_version") or "")
+            new_latest = str(res.get("latest_version") or "")
+            prev_auto_at = float(self.update_status.get("auto_update_at") or 0.0)
+            keep_auto_at = prev_auto_at if (prev_latest == new_latest and new_latest) else 0.0
+            status_msg = self.update_status.get("status_msg", "") if applying else ""
+            self.update_status = {
+                **res,
+                "applying": applying,
+                "auto_update_at": keep_auto_at,
+                "status_msg": status_msg,
+            }
+        self._maybe_schedule_auto_update()
+        with self.lock:
             return dict(self.update_status)
 
     def _loop(self) -> None:
@@ -130,8 +173,19 @@ class SyncEngine:
                     self._room_sync(force_push=self._dirty_push and (now - float(self.sync_status["last_push"]) >= 30.0))
                 if now - self._last_pdf_gen >= 600.0:
                     self._maybe_auto_pdf(force=False)
-                if now - self._last_update_check >= 1800.0:
+                if now - self._last_update_check >= 300.0:
                     self._check_update()
+                with self.lock:
+                    due = (
+                        float(self.update_status.get("auto_update_at") or 0.0) > 0.0
+                        and now >= float(self.update_status["auto_update_at"])
+                        and not self.update_status.get("applying")
+                        and self._on_shutdown is not None
+                    )
+                    if due:
+                        self.update_status["auto_update_at"] = 0.0
+                if due:
+                    self.apply_update_async(self._on_shutdown)
             except Exception as exc:
                 with self.lock:
                     self.sync_status["last_error"] = str(exc)[:200]
@@ -190,10 +244,13 @@ class SyncEngine:
             except Exception as exc:
                 err = f"Push: {str(exc)[:140]}"
 
+        peer_newer = False
         try:
             msgs = client.pull_messages(room, since="all")
             with self.lock:
                 for m in msgs:
+                    if isinstance(m, dict) and m.get("app_version") and is_newer(str(m.get("app_version")), APP_VERSION):
+                        peer_newer = True
                     self.store.merge_remote_payload(m)
                 self.sync_status["messages_seen"] = len(msgs)
         except Exception as exc:
@@ -204,6 +261,9 @@ class SyncEngine:
             self.sync_status["last_sync"] = time.time()
             self.sync_status["last_error"] = err
             self.sync_status["state"] = "error" if err else "ok"
+
+        if peer_newer and (time.time() - self._last_update_check >= 30.0):
+            threading.Thread(target=self._check_update, daemon=True).start()
 
     def sync_now(self, force_push: bool = True) -> dict[str, Any]:
         with self.lock:
@@ -287,6 +347,8 @@ class SyncEngine:
 
 def make_server(engine: SyncEngine, port: int = 0, on_shutdown=None) -> ThreadingHTTPServer:
     ui_file = resolve_ui_path()
+    if on_shutdown is not None:
+        engine.set_shutdown_callback(on_shutdown)
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, format: str, *args) -> None:
@@ -353,6 +415,13 @@ def make_server(engine: SyncEngine, port: int = 0, on_shutdown=None) -> Threadin
                     with engine.lock:
                         engine.store.update_settings(body)
                         engine._dirty_push = True
+                    if "auto_update" in body:
+                        if bool(body["auto_update"]):
+                            engine._cancelled_version = ""
+                            engine._maybe_schedule_auto_update()
+                        else:
+                            with engine.lock:
+                                engine.update_status["auto_update_at"] = 0.0
                     threading.Thread(target=engine.sync_now, kwargs={"force_push": True}, daemon=True).start()
                     self._send_json(engine.get_state())
                     return
@@ -390,6 +459,10 @@ def make_server(engine: SyncEngine, port: int = 0, on_shutdown=None) -> Threadin
                     return
                 if path == "/api/update/check":
                     engine._check_update()
+                    self._send_json(engine.get_state())
+                    return
+                if path == "/api/update/cancel":
+                    engine.cancel_auto_update()
                     self._send_json(engine.get_state())
                     return
                 if path == "/api/update/apply":

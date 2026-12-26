@@ -41,11 +41,17 @@ def main() -> int:
     stop_flag = threading.Event()
 
     server_ref: list = []
+    browser_proc: list = []
 
     def do_shutdown() -> None:
         stop_flag.set()
         if server_ref:
             server_ref[0].shutdown()
+        if browser_proc and browser_proc[0].poll() is None:
+            try:
+                browser_proc[0].terminate()
+            except Exception:
+                pass
 
     httpd = make_server(engine, port=args.port, on_shutdown=do_shutdown)
     server_ref.append(httpd)
@@ -79,6 +85,7 @@ def main() -> int:
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
             )
+            browser_proc.append(proc)
             try:
                 while proc.poll() is None and not stop_flag.is_set():
                     time.sleep(0.5)

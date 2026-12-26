@@ -333,8 +333,12 @@
 
         <div class="divider"></div>
         <div class="note" id="surfaces-box" style="margin-bottom:10px"></div>
+        <label class="inline" style="margin-bottom:10px;cursor:pointer;font-size:12.5px;color:#dceaff">
+          <input type="checkbox" id="chk-auto-update" style="accent-color:#38e8ff;width:15px;height:15px">
+          <span>Auto-update &amp; restart automatically when a new version is pushed</span>
+        </label>
         <div class="inline" style="justify-content:space-between;flex-wrap:wrap">
-          <span class="note" id="version-box">QuotaSync v1.1.0</span>
+          <span class="note" id="version-box">QuotaSync v1.2.0</span>
           <div class="inline">
             <button type="button" class="btn btn-ghost" id="btn-check-update">Check for Updates</button>
             <button type="button" class="btn" id="btn-apply-update" hidden>Update &amp; Restart</button>
@@ -609,11 +613,24 @@ function renderAll(st) {
   const devs = st.devices || [];
 
   const updBanner = $("#update-banner");
+  const autoRem = upd.auto_update_at ? Math.max(0, Math.ceil(upd.auto_update_at - Date.now() / 1000)) : 0;
   if (upd.update_available) {
     updBanner.hidden = false;
-    updBanner.innerHTML = `<span><strong>Update ${esc(upd.latest_version)} available!</strong> You're on v${esc(st.app_version || "1.1.0")}. ${upd.status_msg ? esc(upd.status_msg) : "Click to download, swap & restart automatically."}</span><button type="button" class="btn" id="btn-banner-update" ${upd.applying ? "disabled" : ""}>${upd.applying ? "Updating..." : "Update & Restart"}</button>`;
-    const bb = updBanner.querySelector("#btn-banner-update");
-    if (bb) bb.addEventListener("click", triggerApplyUpdate);
+    if (autoRem > 0 && !upd.applying) {
+      updBanner.innerHTML = `<span><strong>Auto-updating to ${esc(upd.latest_version)} in ${autoRem}s...</strong> You're on v${esc(st.app_version || "1.2.0")}.</span><div class="inline"><button type="button" class="btn" id="btn-banner-update">Update Now</button><button type="button" class="btn btn-ghost" id="btn-banner-cancel">Cancel</button></div>`;
+      const bb = updBanner.querySelector("#btn-banner-update");
+      if (bb) bb.addEventListener("click", triggerApplyUpdate);
+      const bc = updBanner.querySelector("#btn-banner-cancel");
+      if (bc) bc.addEventListener("click", async () => {
+        const r = await fetch("/api/update/cancel", { method: "POST" });
+        if (r.ok) renderAll(await r.json());
+        toast("Auto-update cancelled for this version");
+      });
+    } else {
+      updBanner.innerHTML = `<span><strong>Update ${esc(upd.latest_version)} available!</strong> You're on v${esc(st.app_version || "1.2.0")}. ${upd.status_msg ? esc(upd.status_msg) : "Click to download, swap & restart automatically."}</span><button type="button" class="btn" id="btn-banner-update" ${upd.applying ? "disabled" : ""}>${upd.applying ? "Updating..." : "Update & Restart"}</button>`;
+      const bb = updBanner.querySelector("#btn-banner-update");
+      if (bb) bb.addEventListener("click", triggerApplyUpdate);
+    }
   } else {
     updBanner.hidden = true;
   }
@@ -653,7 +670,9 @@ function renderAll(st) {
 
   const surfs = st.surfaces_detected || [];
   $("#surfaces-box").innerHTML = `<strong>Tracked Surfaces:</strong> ${surfs.length ? surfs.map(s => `<span class="tag">${esc(s)}</span>`).join(" ") : "Scanning ~/.gemini/*/brain..."}`;
-  $("#version-box").innerHTML = `<strong>v${esc(st.app_version || "1.1.0")}</strong> &middot; ${esc(st.github_repo || "zodiaczeen/QuotaSync")}`;
+  const chkAuto = $("#chk-auto-update");
+  if (chkAuto) chkAuto.checked = st.settings?.auto_update !== false;
+  $("#version-box").innerHTML = `<strong>v${esc(st.app_version || "1.2.0")}</strong> &middot; ${esc(st.github_repo || "zodiaczeen/QuotaSync")}`;
   $("#btn-apply-update").hidden = !upd.update_available;
   $("#btn-apply-update").disabled = Boolean(upd.applying);
   $("#update-msg").textContent = upd.status_msg || (upd.ok && !upd.update_available && upd.latest_version ? `Up to date (${upd.latest_version})` : (upd.error ? `Update check: ${upd.error}` : ""));
@@ -801,8 +820,21 @@ $("#btn-check-update").addEventListener("click", async () => {
 
 $("#btn-apply-update").addEventListener("click", triggerApplyUpdate);
 
+$("#chk-auto-update").addEventListener("change", async e => {
+  const on = Boolean(e.target.checked);
+  const r = await fetch("/api/settings", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ auto_update: on }),
+  });
+  if (r.ok) {
+    renderAll(await r.json());
+    toast(on ? "Auto-update enabled" : "Auto-update paused");
+  }
+});
+
 fetchState();
-setInterval(fetchState, 6000);
+setInterval(fetchState, 3000);
 </script>
 </body>
 </html>

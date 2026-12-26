@@ -131,6 +131,8 @@ class QuotaStore:
             self.set_cfg("room_code", generate_room_code())
         if not self.get_cfg("relay_url"):
             self.set_cfg("relay_url", DEFAULT_RELAY_URL)
+        if self.get_cfg("auto_update") == "":
+            self.set_cfg("auto_update", "1")
         self.upsert_device(
             self.get_cfg("device_id"),
             self.get_cfg("member_name"),
@@ -158,6 +160,7 @@ class QuotaStore:
             "room_code": self.get_cfg("room_code"),
             "relay_url": self.get_cfg("relay_url", DEFAULT_RELAY_URL),
             "agy_path": self.get_cfg("agy_path", ""),
+            "auto_update": self.get_cfg("auto_update", "1") == "1",
         }
 
     def update_settings(self, data: dict[str, Any]) -> dict[str, Any]:
@@ -173,6 +176,8 @@ class QuotaStore:
             self.set_cfg("relay_url", str(data["relay_url"]).strip().rstrip("/"))
         if "agy_path" in data:
             self.set_cfg("agy_path", str(data["agy_path"]).strip())
+        if "auto_update" in data:
+            self.set_cfg("auto_update", "1" if bool(data["auto_update"]) else "0")
         self.upsert_device(
             self.get_cfg("device_id"),
             self.get_cfg("member_name"),
@@ -384,6 +389,7 @@ class QuotaStore:
                 ])
         return {
             "v": 1,
+            "app_version": APP_VERSION,
             "device_id": dev_id,
             "name": dev["name"] if dev else self.get_cfg("member_name"),
             "color": dev["color"] if dev else self.get_cfg("member_color"),

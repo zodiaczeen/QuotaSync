@@ -7,6 +7,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -20,7 +21,9 @@ from crypto_sync import (
     generate_room_code,
 )
 from pdf_report import generate_daily_pdf
+from server import SyncEngine
 from updater import is_newer
+from version import APP_VERSION
 
 
 class TestCryptoSync(unittest.TestCase):
@@ -232,6 +235,77 @@ class TestV11Features(unittest.TestCase):
         self.assertFalse(is_newer("v1.1.0", "1.1.0"))
         self.assertFalse(is_newer("v1.0.9", "1.1.0"))
         self.assertTrue(is_newer("2.0", "1.9.9"))
+
+
+class TestV12AutoUpdate(unittest.TestCase):
+    def test_auto_update_setting_and_payload_version(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            store = QuotaStore(Path(td) / "au.db")
+            self.assertTrue(store.get_settings()["auto_update"])
+            self.assertEqual(store.build_sync_payload()["app_version"], APP_VERSION)
+
+            store.update_settings({"auto_update": False})
+            self.assertFalse(store.get_settings()["auto_update"])
+            store.update_settings({"auto_update": True})
+            self.assertTrue(store.get_settings()["auto_update"])
+            store.close()
+
+    def test_schedule_and_cancel_auto_update(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            store = QuotaStore(Path(td) / "sched.db")
+            engine = SyncEngine(store)
+            engine.set_shutdown_callback(lambda: None)
+            engine.update_status.update({
+                "update_available": True,
+                "latest_version": "v9.9.9",
+                "applying": False,
+                "auto_update_at": 0.0,
+            })
+            with mock.patch("server.getattr", side_effect=lambda obj, name, default=None: True if name == "frozen" else getattr(obj, name, default)):
+                engine._maybe_schedule_auto_update()
+                self.assertGreater(engine.update_status["auto_update_at"], time.time())
+                self.assertIn("v9.9.9", engine.update_status["status_msg"])
+
+                engine.cancel_auto_update()
+                self.assertEqual(engine.update_status["auto_update_at"], 0.0)
+
+                # Cancelled version must not be rescheduled
+                engine._maybe_schedule_auto_update()
+                self.assertEqual(engine.update_status["auto_update_at"], 0.0)
+            store.close()
+
+    def test_peer_newer_version_triggers_check_update(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            store = QuotaStore(Path(td) / "peer.db")
+            engine = SyncEngine(store)
+            called = []
+
+            class FakeClient:
+                def __init__(self, relay):
+                    pass
+
+                def push_state(self, room, payload):
+                    pass
+
+                def pull_messages(self, room, since="all"):
+                    return [{"v": 1, "device_id": "peer123", "name": "GF", "color": "#ff6ec7", "app_version": "9.9.9", "buckets": [], "snaps": []}]
+
+            class ImmediateThread:
+                def __init__(self, target=None, daemon=None):
+                    self._target = target
+
+                def start(self):
+                    if self._target:
+                        self._target()
+
+            with (
+                mock.patch("server.RoomSyncClient", FakeClient),
+                mock.patch.object(engine, "_check_update", side_effect=lambda: called.append(True)),
+                mock.patch("server.threading.Thread", ImmediateThread),
+            ):
+                engine._room_sync(force_push=False)
+            store.close()
+            self.assertEqual(called, [True])
 
 
 if __name__ == "__main__":
