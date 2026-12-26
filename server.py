@@ -71,10 +71,52 @@ class SyncEngine:
         self._dirty_push = True
         self._on_shutdown = None
         self._cancelled_version = ""
+        self._window_lifecycle = False
+        self._started_at = time.time()
+        self._client_seen = False
+        self._last_client_ping = 0.0
+        self._close_deadline = 0.0
+        self._missed_heartbeats = 0
         self._thread: threading.Thread | None = None
 
     def set_shutdown_callback(self, cb) -> None:
         self._on_shutdown = cb
+
+    def enable_window_lifecycle(self, on_shutdown) -> None:
+        self._on_shutdown = on_shutdown
+        self._window_lifecycle = True
+        self._started_at = time.time()
+
+    def note_client_activity(self) -> None:
+        with self.lock:
+            self._client_seen = True
+            self._last_client_ping = time.time()
+            self._close_deadline = 0.0
+            self._missed_heartbeats = 0
+
+    def note_window_closing(self, grace_secs: float = 4.0) -> None:
+        with self.lock:
+            self._close_deadline = time.time() + grace_secs
+
+    def _check_window_lifecycle(self, now: float) -> bool:
+        if not self._window_lifecycle:
+            return False
+        with self.lock:
+            if self.update_status.get("applying"):
+                return False
+            if self._close_deadline > 0.0 and now >= self._close_deadline:
+                return True
+            if self._client_seen:
+                if now - self._last_client_ping > 6.0:
+                    self._missed_heartbeats += 1
+                else:
+                    self._missed_heartbeats = 0
+                if self._missed_heartbeats >= 10:
+                    return True
+            else:
+                if now - self._started_at > 45.0:
+                    return True
+        return False
 
     def cancel_auto_update(self) -> dict[str, Any]:
         with self.lock:
@@ -186,6 +228,9 @@ class SyncEngine:
                         self.update_status["auto_update_at"] = 0.0
                 if due:
                     self.apply_update_async(self._on_shutdown)
+                if self._check_window_lifecycle(now) and self._on_shutdown is not None:
+                    self._on_shutdown()
+                    break
             except Exception as exc:
                 with self.lock:
                     self.sync_status["last_error"] = str(exc)[:200]
@@ -373,6 +418,7 @@ def make_server(engine: SyncEngine, port: int = 0, on_shutdown=None) -> Threadin
             parsed = urlparse(self.path)
             path = parsed.path
             if path in ("/", "/index.html"):
+                engine.note_client_activity()
                 raw = ui_file.read_bytes()
                 self.send_response(200)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -382,7 +428,12 @@ def make_server(engine: SyncEngine, port: int = 0, on_shutdown=None) -> Threadin
                 self.wfile.write(raw)
                 return
             if path == "/api/state":
+                engine.note_client_activity()
                 self._send_json(engine.get_state())
+                return
+            if path == "/api/window-closing":
+                engine.note_window_closing(4.0)
+                self._send_json({"ok": True})
                 return
             if path == "/api/report/download":
                 qs = parse_qs(parsed.query)
@@ -407,6 +458,16 @@ def make_server(engine: SyncEngine, port: int = 0, on_shutdown=None) -> Threadin
         def do_POST(self) -> None:
             path = urlparse(self.path).path
             try:
+                if path == "/api/window-closing":
+                    engine.note_window_closing(4.0)
+                    self._send_json({"ok": True})
+                    return
+                if path == "/api/shutdown":
+                    self._send_json({"ok": True})
+                    if on_shutdown:
+                        threading.Thread(target=on_shutdown, daemon=True).start()
+                    return
+                engine.note_client_activity()
                 if path == "/api/sync":
                     self._send_json(engine.sync_now(force_push=True))
                     return
@@ -468,11 +529,6 @@ def make_server(engine: SyncEngine, port: int = 0, on_shutdown=None) -> Threadin
                 if path == "/api/update/apply":
                     res = engine.apply_update_async(on_shutdown or (lambda: None))
                     self._send_json(res, status=200 if res.get("ok") else 400)
-                    return
-                if path == "/api/shutdown":
-                    self._send_json({"ok": True})
-                    if on_shutdown:
-                        threading.Thread(target=on_shutdown, daemon=True).start()
                     return
                 self.send_error(404)
             except Exception as exc:

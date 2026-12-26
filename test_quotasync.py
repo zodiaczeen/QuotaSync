@@ -69,9 +69,12 @@ class TestCryptoSync(unittest.TestCase):
             client = RoomSyncClient()
             client.push_state(room, me.build_sync_payload())
             client.push_state(room, gf.build_sync_payload())
-            time.sleep(0.5)
-
-            msgs = client.pull_messages(room, since="all")
+            msgs = []
+            for _ in range(3):
+                time.sleep(0.7)
+                msgs = client.pull_messages(room, since="all")
+                if len(msgs) >= 2:
+                    break
             self.assertGreaterEqual(len(msgs), 2)
             for m in msgs:
                 me.merge_remote_payload(m)
@@ -306,6 +309,42 @@ class TestV12AutoUpdate(unittest.TestCase):
                 engine._room_sync(force_push=False)
             store.close()
             self.assertEqual(called, [True])
+
+
+class TestWindowLifecycle(unittest.TestCase):
+    def test_window_closing_and_refresh_cancel(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            store = QuotaStore(Path(td) / "lc1.db")
+            engine = SyncEngine(store)
+            engine.enable_window_lifecycle(lambda: None)
+
+            engine.note_window_closing(0.05)
+            engine.note_client_activity()  # simulates F5 refresh
+            time.sleep(0.08)
+            self.assertFalse(engine._check_window_lifecycle(time.time()))
+
+            engine.note_window_closing(0.05)
+            time.sleep(0.08)
+            self.assertTrue(engine._check_window_lifecycle(time.time()))
+            store.close()
+
+    def test_missed_heartbeats_threshold(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            store = QuotaStore(Path(td) / "lc2.db")
+            engine = SyncEngine(store)
+            engine.enable_window_lifecycle(lambda: None)
+            engine.note_client_activity()
+
+            future = time.time() + 10.0
+            for _ in range(9):
+                self.assertFalse(engine._check_window_lifecycle(future))
+            # Activity resets the missed heartbeat counter
+            engine.note_client_activity()
+            future2 = time.time() + 10.0
+            for _ in range(9):
+                self.assertFalse(engine._check_window_lifecycle(future2))
+            self.assertTrue(engine._check_window_lifecycle(future2))
+            store.close()
 
 
 if __name__ == "__main__":

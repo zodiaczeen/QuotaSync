@@ -145,7 +145,8 @@ for ($i = 0; $i -lt 30; $i++) {{
   if (-not (Get-Process -Id $targetPid -ErrorAction SilentlyContinue)) {{ break }}
   Start-Sleep -Milliseconds 500
 }}
-for ($j = 0; $j -lt 8; $j++) {{
+Start-Sleep -Milliseconds 400
+for ($j = 0; $j -lt 20; $j++) {{
   try {{
     Copy-Item -LiteralPath $src -Destination $dst -Force -ErrorAction Stop
     break
@@ -154,7 +155,7 @@ for ($j = 0; $j -lt 8; $j++) {{
   }}
 }}
 Remove-Item -LiteralPath $src -Force -ErrorAction SilentlyContinue
-Start-Process -FilePath $dst
+Start-Process -FilePath $dst -WorkingDirectory (Split-Path -Parent $dst)
 Remove-Item -LiteralPath $MyInvocation.MyCommand.Path -Force -ErrorAction SilentlyContinue
 """
     helper_ps1.write_text(script, encoding="ascii")

@@ -368,6 +368,7 @@ let STATE = null;
 let ACTIVE_WIN = "gemini-5h";
 let ACTIVE_TL = "5h";
 let SELECTED_COLOR = "#38e8ff";
+let FAIL_COUNT = 0;
 
 function esc(s) {
   return String(s ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
@@ -605,19 +606,16 @@ function renderSettingsOnce(s) {
   });
 }
 
-function renderAll(st) {
-  STATE = st;
-  const sync = st.sync_status || {};
-  const agy = st.agy_status || {};
+function renderUpdateBanner() {
+  const st = STATE;
+  if (!st) return;
   const upd = st.update_status || {};
-  const devs = st.devices || [];
-
   const updBanner = $("#update-banner");
   const autoRem = upd.auto_update_at ? Math.max(0, Math.ceil(upd.auto_update_at - Date.now() / 1000)) : 0;
   if (upd.update_available) {
     updBanner.hidden = false;
     if (autoRem > 0 && !upd.applying) {
-      updBanner.innerHTML = `<span><strong>Auto-updating to ${esc(upd.latest_version)} in ${autoRem}s...</strong> You're on v${esc(st.app_version || "1.2.0")}.</span><div class="inline"><button type="button" class="btn" id="btn-banner-update">Update Now</button><button type="button" class="btn btn-ghost" id="btn-banner-cancel">Cancel</button></div>`;
+      updBanner.innerHTML = `<span><strong>Auto-updating to ${esc(upd.latest_version)} in ${autoRem}s...</strong> You're on v${esc(st.app_version || "1.2.1")}.</span><div class="inline"><button type="button" class="btn" id="btn-banner-update">Update Now</button><button type="button" class="btn btn-ghost" id="btn-banner-cancel">Cancel</button></div>`;
       const bb = updBanner.querySelector("#btn-banner-update");
       if (bb) bb.addEventListener("click", triggerApplyUpdate);
       const bc = updBanner.querySelector("#btn-banner-cancel");
@@ -627,13 +625,23 @@ function renderAll(st) {
         toast("Auto-update cancelled for this version");
       });
     } else {
-      updBanner.innerHTML = `<span><strong>Update ${esc(upd.latest_version)} available!</strong> You're on v${esc(st.app_version || "1.2.0")}. ${upd.status_msg ? esc(upd.status_msg) : "Click to download, swap & restart automatically."}</span><button type="button" class="btn" id="btn-banner-update" ${upd.applying ? "disabled" : ""}>${upd.applying ? "Updating..." : "Update & Restart"}</button>`;
+      updBanner.innerHTML = `<span><strong>Update ${esc(upd.latest_version)} available!</strong> You're on v${esc(st.app_version || "1.2.1")}. ${upd.status_msg ? esc(upd.status_msg) : "Click to download, swap & restart automatically."}</span><button type="button" class="btn" id="btn-banner-update" ${upd.applying ? "disabled" : ""}>${upd.applying ? "Updating..." : "Update & Restart"}</button>`;
       const bb = updBanner.querySelector("#btn-banner-update");
       if (bb) bb.addEventListener("click", triggerApplyUpdate);
     }
   } else {
     updBanner.hidden = true;
   }
+}
+
+function renderAll(st) {
+  STATE = st;
+  const sync = st.sync_status || {};
+  const agy = st.agy_status || {};
+  const upd = st.update_status || {};
+  const devs = st.devices || [];
+
+  renderUpdateBanner();
 
   const dot = $("#sync-dot");
   dot.className = "dot" + (sync.state === "error" ? " err" : (devs.length < 2 ? " warn" : ""));
@@ -664,7 +672,9 @@ function renderAll(st) {
 
   $("#agy-box").innerHTML = agy.ok
     ? `<span style="color:#3de88f;font-weight:700">Connected</span> &middot; <code>${esc(agy.agy_path)}</code><br>Last quota read: ${fmtAgo(agy.last_check)}`
-    : `<span style="color:#ffaa42;font-weight:700">Not connected</span> &middot; ${esc(agy.error || "agy CLI not found")}<br>If your partner's PC doesn't have <code>agy</code>, she still sees live quota synced from your PC!`;
+    : (!agy.last_check && agy.agy_path
+      ? `<span style="color:#38e8ff;font-weight:700">Connecting to agy CLI...</span> &middot; <code>${esc(agy.agy_path)}</code><br>Reading live 5-hour &amp; weekly limits...`
+      : `<span style="color:#ffaa42;font-weight:700">Not connected</span> &middot; ${esc(agy.error || "agy CLI not found")}<br>If your partner's PC doesn't have <code>agy</code>, she still sees live quota synced from your PC!`);
   $("#install-msg").textContent = sync.install_msg || "";
   $("#btn-install-agy").disabled = Boolean(sync.installing_agy);
 
@@ -682,8 +692,28 @@ function renderAll(st) {
 async function fetchState() {
   try {
     const r = await fetch("/api/state", { cache: "no-store" });
-    if (r.ok) renderAll(await r.json());
-  } catch (e) {}
+    if (r.ok) {
+      FAIL_COUNT = 0;
+      renderAll(await r.json());
+      return;
+    }
+    FAIL_COUNT += 1;
+  } catch (e) {
+    FAIL_COUNT += 1;
+  }
+  if (FAIL_COUNT >= 2) {
+    if (STATE?.update_status?.applying) {
+      $("#sync-text").textContent = "Restarting into updated QuotaSync...";
+      try { window.close(); } catch {}
+    } else {
+      $("#sync-dot").className = "dot err";
+      $("#sync-text").textContent = "Disconnected — reopen QuotaSync.exe";
+      const banner = $("#pair-banner");
+      banner.hidden = false;
+      banner.className = "banner";
+      banner.innerHTML = `<span><strong>QuotaSync background app stopped.</strong> Close this window and reopen QuotaSync.exe.</span>`;
+    }
+  }
 }
 
 async function copyRoom() {
@@ -833,8 +863,17 @@ $("#chk-auto-update").addEventListener("change", async e => {
   }
 });
 
+window.addEventListener("pagehide", () => {
+  try { navigator.sendBeacon("/api/window-closing", "{}"); } catch {}
+});
+
 fetchState();
 setInterval(fetchState, 3000);
+setInterval(() => {
+  if (STATE?.update_status?.auto_update_at && STATE.update_status.auto_update_at > Date.now() / 1000) {
+    renderUpdateBanner();
+  }
+}, 1000);
 </script>
 </body>
 </html>

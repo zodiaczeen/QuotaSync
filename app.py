@@ -28,6 +28,29 @@ def find_browser_exe() -> str | None:
     return shutil.which("msedge") or shutil.which("chrome")
 
 
+def _close_app_browser_window(port: int) -> None:
+    """Close only the QuotaSync --app browser window tied to localhost:<port>."""
+    if not port:
+        return
+    needle = f"--app=http://127.0.0.1:{port}/"
+    ps = (
+        f"Get-CimInstance Win32_Process | "
+        f"Where-Object {{ ($_.Name -eq 'msedge.exe' -or $_.Name -eq 'chrome.exe') -and $_.CommandLine -like '*{needle}*' }} | "
+        f"ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }}"
+    )
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    try:
+        subprocess.run(
+            ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=5,
+            creationflags=flags,
+        )
+    except Exception:
+        pass
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="QuotaSync Shared Antigravity Monitor")
     parser.add_argument("--headless", action="store_true", help="Run API server without launching a window.")
@@ -41,22 +64,26 @@ def main() -> int:
     stop_flag = threading.Event()
 
     server_ref: list = []
-    browser_proc: list = []
+    port_ref: list[int] = [0]
 
     def do_shutdown() -> None:
         stop_flag.set()
         if server_ref:
-            server_ref[0].shutdown()
-        if browser_proc and browser_proc[0].poll() is None:
             try:
-                browser_proc[0].terminate()
+                server_ref[0].shutdown()
             except Exception:
                 pass
+        if not args.headless and port_ref[0]:
+            _close_app_browser_window(port_ref[0])
 
     httpd = make_server(engine, port=args.port, on_shutdown=do_shutdown)
     server_ref.append(httpd)
     actual_port = httpd.server_address[1]
+    port_ref[0] = actual_port
     url = f"http://127.0.0.1:{actual_port}/"
+
+    if not args.headless:
+        engine.enable_window_lifecycle(do_shutdown)
 
     engine.start()
     srv_thread = threading.Thread(target=httpd.serve_forever, daemon=True)
@@ -73,29 +100,33 @@ def main() -> int:
         if browser:
             profile_dir = default_data_dir() / "browser_profile"
             profile_dir.mkdir(parents=True, exist_ok=True)
-            proc = subprocess.Popen(
-                [
-                    browser,
-                    f"--app={url}",
-                    "--window-size=1180,860",
-                    f"--user-data-dir={profile_dir}",
-                    "--no-first-run",
-                    "--no-default-browser-check",
-                ],
+            cmd = [
+                browser,
+                f"--app={url}",
+                "--window-size=1180,860",
+                f"--user-data-dir={profile_dir}",
+                "--no-first-run",
+                "--no-default-browser-check",
+            ]
+            if "msedge" in Path(browser).name.lower():
+                cmd.append("--edge-skip-compat-layer-relaunch")
+            subprocess.Popen(
+                cmd,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
             )
-            browser_proc.append(proc)
+            # Do NOT exit when Edge's launcher process exits due to relaunch;
+            # engine's heartbeat / pagehide lifecycle manages clean shutdown.
             try:
-                while proc.poll() is None and not stop_flag.is_set():
-                    time.sleep(0.5)
+                while not stop_flag.is_set():
+                    time.sleep(0.25)
             except KeyboardInterrupt:
                 pass
         else:
             webbrowser.open(url)
             try:
                 while not stop_flag.is_set():
-                    time.sleep(0.5)
+                    time.sleep(0.25)
             except KeyboardInterrupt:
                 pass
 
