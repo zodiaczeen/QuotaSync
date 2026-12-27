@@ -33,6 +33,7 @@ $xmlText = @"
       <text>{b_xml}</text>
     </binding>
   </visual>
+  <audio src="ms-winsoundevent:Notification.Default"/>
 </toast>
 "@
 try {{

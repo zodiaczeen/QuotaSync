@@ -965,46 +965,35 @@ async function saveNotifStatus(statusVal) {
 }
 
 async function requestWindowsNotifPermission() {
-  let perm = "granted";
-  if ("Notification" in window) {
-    try {
-      perm = await Notification.requestPermission();
-    } catch {
-      perm = "granted";
-    }
+  // QuotaSync uses native Windows WinRT Toast notifications directly (Edge --app mode blocks browser Notification API).
+  await fetch("/api/alerts/test", { method: "POST" }).catch(() => {});
+  await fetch("/api/settings", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ alert_enabled: true, notif_status: "granted" }),
+  }).then(async r => {
+    if (r.ok) renderAll(await r.json());
+  }).catch(() => {});
+  playSoftPing();
+  // Best-effort browser Notification permission as optional bonus (never blocks native Windows toasts)
+  if ("Notification" in window && Notification.permission === "default") {
+    try { Notification.requestPermission().catch(() => {}); } catch {}
   }
-  if (perm === "granted") {
-    try {
-      new Notification("QuotaSync Notifications Enabled", {
-        body: "You'll now get live Windows notifications & emojis from your partner!",
-      });
-    } catch {}
-    await fetch("/api/alerts/test", { method: "POST" }).catch(() => {});
-    await saveNotifStatus("granted");
-    toast("Windows notifications enabled!");
-  } else {
-    await saveNotifStatus("denied");
-    toast("Browser notifications blocked — native Windows toast fallback stays active.");
-  }
+  toast("Windows Notifications enabled! Check the desktop test popup.");
 }
 
 function renderNotifPermissionBanner(st) {
   const banner = $("#notif-perm-banner");
   if (!banner) return;
   const saved = st?.settings?.notif_status || "";
-  const browserPerm = ("Notification" in window) ? Notification.permission : "unsupported";
-  if (saved === "granted" && (browserPerm === "granted" || browserPerm === "unsupported")) {
-    banner.hidden = true;
-    return;
-  }
-  if (saved === "dismissed") {
+  if (saved === "granted" || saved === "dismissed") {
     banner.hidden = true;
     return;
   }
   const partner = (st?.devices || []).find(d => !d.is_local);
   const who = partner ? esc(partner.name) : "your partner";
   banner.hidden = false;
-  banner.innerHTML = `<span><strong>Allow Windows Notifications from ${who}?</strong> Enable instant desktop alerts for messages, emojis &amp; quota limits.</span><div class="inline"><button type="button" class="btn" id="btn-allow-notif">Enable Notifications</button><button type="button" class="btn btn-ghost" id="btn-dismiss-notif">Not Now</button></div>`;
+  banner.innerHTML = `<span><strong>Allow Windows Notifications from ${who}?</strong> Enable instant Windows desktop popups for messages, emojis &amp; quota alerts.</span><div class="inline"><button type="button" class="btn" id="btn-allow-notif">Enable Notifications</button><button type="button" class="btn btn-ghost" id="btn-dismiss-notif">Not Now</button></div>`;
   const allowBtn = banner.querySelector("#btn-allow-notif");
   if (allowBtn) allowBtn.addEventListener("click", requestWindowsNotifPermission);
   const noBtn = banner.querySelector("#btn-dismiss-notif");
@@ -1060,6 +1049,7 @@ function renderPartnerMessages() {
           try { new Notification(`QuotaSync: ${m.from_name}`, { body: m.body }); } catch {}
         }
         playSoftPing();
+        toast(`${m.from_name}: ${m.body.slice(0, 48)}`);
       }
     }
   }

@@ -36,4 +36,4 @@ git push origin main
 
 gh release create $Tag $Exe --title "QuotaSync $Tag" --notes $Notes
 Write-Host "PUBLISHED $Tag! Running QuotaSync apps will auto-update & restart automatically."
-Start-Process -FilePath $Exe -WorkingDirectory $Root
+Start-Process -FilePath "explorer.exe" -ArgumentList $Exe
