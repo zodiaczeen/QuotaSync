@@ -156,8 +156,19 @@
   .flag-pill.warn { background: rgba(255, 170, 66, 0.16); border-color: rgba(255, 170, 66, 0.4); color: #ffd9a8; }
   .diag-warn { padding: 9px 12px; border-radius: 10px; margin-bottom: 8px; font-size: 12px; border: 1px solid rgba(255,170,66,0.35); background: rgba(255,170,66,0.09); color: #ffe3bc; }
   .diag-warn.crit { border-color: rgba(255,107,107,0.45); background: rgba(255,107,107,0.12); color: #ffd4d4; }
+  .diag-warn.ok { border-color: rgba(61,232,143,0.35); background: rgba(61,232,143,0.08); color: #c4f9dc; }
   .diag-warn strong { color: #fff; }
   .diag-warn small { display: block; color: var(--muted); margin-top: 2px; font-size: 11px; }
+  .cur-metrics { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; margin: 10px 0; }
+  @media (max-width: 720px) { .cur-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+  .cur-tile { background: rgba(8, 13, 24, 0.72); border: 1px solid var(--card-border); border-radius: 10px; padding: 10px 12px; }
+  .cur-tile small { display: block; font-size: 10.5px; color: var(--muted); }
+  .cur-tile strong { font-size: 16px; color: #eef5ff; }
+  .emoji-chip { border: 1px solid var(--card-border); background: rgba(255,255,255,0.05); color: #eef5ff; font-size: 12.5px; font-weight: 600; padding: 4px 9px; border-radius: 999px; cursor: pointer; transition: 0.15s; }
+  .emoji-chip:hover { background: rgba(56,232,255,0.18); border-color: rgba(56,232,255,0.45); }
+  .pmsg-list { display: flex; flex-direction: column; gap: 5px; margin-top: 10px; max-height: 150px; overflow-y: auto; }
+  .pmsg-item { display: flex; align-items: baseline; gap: 8px; font-size: 12.5px; padding: 5px 9px; border-radius: 8px; background: rgba(8, 13, 24, 0.55); border: 1px solid rgba(255,255,255,0.05); }
+  .pmsg-item .pmsg-meta { margin-left: auto; font-size: 10.5px; color: var(--muted); white-space: nowrap; }
 
   /* Chart */
   .chart-wrap { width: 100%; overflow: hidden; }
@@ -258,23 +269,56 @@
       <div class="chart-wrap" id="timeline-chart"></div>
     </div>
 
+    <div class="card section" id="card-partner-msg">
+      <div class="section-bar" style="margin-bottom:8px">
+        <div>
+          <h2>Ping Partner (Windows Notification)</h2>
+          <span class="card-sub" id="partner-msg-sub">Send a quick text or emoji straight to your partner's Windows notifications (E2E encrypted).</span>
+        </div>
+        <div class="inline" style="flex-wrap:wrap" id="emoji-chips">
+          <button type="button" class="emoji-chip" data-msg="👋">👋</button>
+          <button type="button" class="emoji-chip" data-msg="❤️">❤️</button>
+          <button type="button" class="emoji-chip" data-msg="🥺">🥺</button>
+          <button type="button" class="emoji-chip" data-msg="🔥">🔥</button>
+          <button type="button" class="emoji-chip" data-msg="⏸️ Pause?">⏸️ Pause?</button>
+          <button type="button" class="emoji-chip" data-msg="✅ Free!">✅ Free!</button>
+          <button type="button" class="emoji-chip" data-msg="☕ Break?">☕ Break?</button>
+          <button type="button" class="emoji-chip" data-msg="🎉">🎉</button>
+        </div>
+      </div>
+      <div class="inline">
+        <input class="input" id="inp-partner-msg" maxlength="240" placeholder="Send a text or emoji to partner's Windows notifications...">
+        <button type="button" class="btn" id="btn-send-msg">Send</button>
+      </div>
+      <div class="pmsg-list" id="partner-msg-list"></div>
+    </div>
+
     <div class="card section" id="card-diagnostics">
       <div class="section-bar">
         <div>
-          <h2>Burn Diagnostics &amp; Heavy Chats (24h)</h2>
-          <span class="card-sub">Spots bloated contexts, tool loops, retries &amp; cache misses using numeric stats only.</span>
+          <h2>Burn Diagnostics &amp; Active Chat</h2>
+          <span class="card-sub">Chat titles stay 100% local on this PC (never synced).</span>
         </div>
-        <div class="inline" id="diag-rate-pills" style="flex-wrap:wrap"></div>
+        <div class="inline" style="flex-wrap:wrap">
+          <div class="seg-tabs" id="diag-tabs">
+            <button type="button" class="seg-btn active" data-diag="current">Current Chat</button>
+            <button type="button" class="seg-btn" data-diag="history">24h History</button>
+          </div>
+          <div class="inline" id="diag-rate-pills" style="flex-wrap:wrap"></div>
+        </div>
       </div>
-      <div id="diag-warnings"></div>
-      <div style="overflow-x:auto">
-        <table>
-          <thead><tr><th>Chat</th><th>Model</th><th>User / Model</th><th>Peak Context</th><th>Cache Hit</th><th>Errors</th><th>Share</th><th>Flags</th></tr></thead>
-          <tbody id="diag-hotspots-body"></tbody>
-        </table>
+      <div id="diag-current-view"></div>
+      <div id="diag-history-view" hidden>
+        <div id="diag-warnings"></div>
+        <div style="overflow-x:auto">
+          <table>
+            <thead><tr><th>Chat</th><th>Model</th><th>User / Model</th><th>Peak Context</th><th>Cache Hit</th><th>Errors</th><th>Share</th><th>Flags</th></tr></thead>
+            <tbody id="diag-hotspots-body"></tbody>
+          </table>
+        </div>
+        <div class="bar-legend" id="diag-models" style="margin-top:10px"></div>
       </div>
-      <div class="bar-legend" id="diag-models" style="margin-top:10px"></div>
-      <div class="note" style="margin-top:6px">Tip: Run <code>/compact</code> or start a fresh chat whenever context exceeds 150K tokens.</div>
+      <div class="note" style="margin-top:8px">Tip: Run <code>/compact</code> or start a fresh chat whenever context exceeds 150K tokens.</div>
     </div>
   </section>
 
@@ -415,6 +459,7 @@ const $ = s => document.querySelector(s);
 let STATE = null;
 let ACTIVE_WIN = "gemini-5h";
 let ACTIVE_TL = "5h";
+let ACTIVE_DIAG = "current";
 let SELECTED_COLOR = "#38e8ff";
 let FAIL_COUNT = 0;
 
@@ -816,6 +861,7 @@ function renderAll(st) {
   renderPoolCard($("#card-3p"), "Partner Models", "Claude & GPT via Google", "#a882ff", st.windows["3p-5h"], st.windows["3p-weekly"]);
   renderMembers();
   renderTimeline();
+  renderPartnerMessages();
   renderDiagnostics();
   renderHistory();
   renderSettingsOnce(st.settings || {});
@@ -866,9 +912,40 @@ async function fetchState() {
   }
 }
 
+function renderPartnerMessages() {
+  const listEl = $("#partner-msg-list");
+  const subEl = $("#partner-msg-sub");
+  if (!listEl) return;
+  const devs = STATE?.devices || [];
+  const partner = devs.find(d => !d.is_local);
+  if (subEl) {
+    subEl.textContent = partner
+      ? `Direct to ${partner.name} (last seen ${fmtAgo(partner.last_seen)}) — E2E encrypted.`
+      : "Pair with your partner to send direct Windows notifications & emojis.";
+  }
+  const msgs = (STATE?.partner_messages || []).slice(0, 6);
+  if (!msgs.length) {
+    listEl.innerHTML = `<div class="note">No messages yet. Tap an emoji or type a message above!</div>`;
+    return;
+  }
+  listEl.innerHTML = msgs.map(m => {
+    const dev = devs.find(d => d.device_id === m.from_device) || { is_local: m.is_local, color: m.is_local ? "#38e8ff" : "#ff6ec7" };
+    const col = memberDisplayColor(dev, devs);
+    return `
+      <div class="pmsg-item">
+        <span class="leg-dot" style="background:${esc(col)};flex-shrink:0"></span>
+        <strong style="color:${esc(col)};white-space:nowrap">${esc(m.from_name)}</strong>
+        <span style="word-break:break-word">${esc(m.body)}</span>
+        <span class="pmsg-meta">${fmtAgo(m.created_at)}</span>
+      </div>
+    `;
+  }).join("");
+}
+
 function renderDiagnostics() {
   const diag = STATE?.diagnostics;
   const pillsEl = $("#diag-rate-pills");
+  const curEl = $("#diag-current-view");
   const warnEl = $("#diag-warnings");
   const bodyEl = $("#diag-hotspots-body");
   const modEl = $("#diag-models");
@@ -890,6 +967,41 @@ function renderDiagnostics() {
   }
   pillsEl.innerHTML = pills.join("");
 
+  // Current Active Chat view
+  if (curEl) {
+    const cc = diag.current_chat;
+    if (!cc) {
+      curEl.innerHTML = `<div class="note">No local chat turns recorded yet.</div>`;
+    } else {
+      const heading = cc.title ? `${esc(cc.title)} <code style="color:var(--cyan);font-size:12px">(${esc(cc.short_id)})</code>` : `<code style="color:var(--cyan)">${esc(cc.short_id)}</code>`;
+      const liveBadge = cc.not_fully_idle ? `<span class="m-badge" style="background:rgba(61,232,143,0.18);color:#9ef7c6;border:1px solid rgba(61,232,143,0.4)">LIVE</span>` : "";
+      const ratio = cc.turn_ratio != null ? `${cc.turn_ratio.toFixed(1)}x` : "—";
+      const actionsHtml = (cc.actions || []).map(a => {
+        const cls = a.severity === "critical" ? "crit" : (a.severity === "ok" ? "ok" : "");
+        return `<div class="diag-warn ${cls}">${esc(a.text)}</div>`;
+      }).join("");
+      curEl.innerHTML = `
+        <div class="inline" style="justify-content:space-between;flex-wrap:wrap;margin-top:4px">
+          <div class="inline" style="flex-wrap:wrap;gap:8px">
+            <strong style="font-size:14.5px">${heading}</strong>
+            ${liveBadge}
+            ${cc.top_model ? `<span class="tag">${esc(cc.top_model)}</span>` : ""}
+          </div>
+          <span class="card-sub">Active ${fmtAgo(cc.last_ts)}</span>
+        </div>
+        <div class="cur-metrics">
+          <div class="cur-tile"><small>Peak Context</small><strong>${fmtTok(cc.peak_ctx)}</strong></div>
+          <div class="cur-tile"><small>User / Model (Full Chat)</small><strong>${cc.user_msgs} / ${cc.total_turns} <span class="note">(${ratio})</span></strong></div>
+          <div class="cur-tile"><small>Cache Hit</small><strong>${cc.cache_hit_pct.toFixed(0)}%</strong></div>
+          <div class="cur-tile"><small>Errors / 10m Turns</small><strong>${cc.error_steps} / ${cc.turns_last_10m}</strong></div>
+        </div>
+        <div style="font-size:11.5px;font-weight:700;color:var(--muted);text-transform:uppercase;letter-spacing:0.04em;margin-bottom:5px">What's Going Wrong / Action</div>
+        ${actionsHtml}
+      `;
+    }
+  }
+
+  // 24h History view
   const warns = diag.warnings || [];
   warnEl.innerHTML = warns.slice(0, 4).map(w => `
     <div class="diag-warn ${w.severity === "critical" ? "crit" : ""}">
@@ -912,15 +1024,20 @@ function renderDiagnostics() {
   } else {
     bodyEl.innerHTML = hotspots.map(h => {
       const ratio = h.turn_ratio != null ? `${h.turn_ratio.toFixed(1)}x` : "—";
+      const totT = h.total_turns || h.turns;
+      const tLabel = totT !== h.turns ? `${h.user_msgs} / ${totT} <span class="note">(${ratio}, ${h.turns} in 24h)</span>` : `${h.user_msgs} / ${totT} <span class="note">(${ratio})</span>`;
+      const chatLabel = h.title
+        ? `<strong>${esc(h.title.slice(0, 28))}</strong><br><code style="color:var(--cyan);font-size:11px">${esc(h.short_id)}</code>`
+        : `<code style="color:var(--cyan)">${esc(h.short_id)}</code>`;
       const flags = (h.flags || []).map(f => {
         const meta = flagLabels[f] || [f.toUpperCase(), "warn"];
         return `<span class="flag-pill ${meta[1]}">${esc(meta[0])}</span>`;
       }).join("") || `<span class="flag-pill">OK</span>`;
       return `
         <tr>
-          <td><code style="color:var(--cyan)">${esc(h.short_id)}</code></td>
+          <td>${chatLabel}</td>
           <td>${esc(h.top_model || "—")}</td>
-          <td>${h.user_msgs} / ${h.turns} <span class="note">(${ratio})</span></td>
+          <td>${tLabel}</td>
           <td><strong>${fmtTok(h.peak_ctx)}</strong></td>
           <td>${h.cache_hit_pct.toFixed(0)}%</td>
           <td>${h.error_steps}</td>
@@ -983,6 +1100,52 @@ $("#tl-tabs").addEventListener("click", e => {
   ACTIVE_TL = b.dataset.tl;
   document.querySelectorAll("#tl-tabs .seg-btn").forEach(x => x.classList.toggle("active", x === b));
   renderTimeline();
+});
+
+$("#diag-tabs").addEventListener("click", e => {
+  const b = e.target.closest("[data-diag]");
+  if (!b) return;
+  ACTIVE_DIAG = b.dataset.diag;
+  document.querySelectorAll("#diag-tabs .seg-btn").forEach(x => x.classList.toggle("active", x === b));
+  $("#diag-current-view").hidden = ACTIVE_DIAG !== "current";
+  $("#diag-history-view").hidden = ACTIVE_DIAG !== "history";
+});
+
+async function sendPartnerMsg(text) {
+  const clean = String(text || "").trim();
+  if (!clean) return;
+  const r = await fetch("/api/message", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ body: clean }),
+  });
+  if (r.ok) {
+    renderAll(await r.json());
+    toast("Sent to partner: " + clean.slice(0, 28));
+  } else {
+    toast("Failed to send message");
+  }
+}
+
+$("#btn-send-msg").addEventListener("click", () => {
+  const inp = $("#inp-partner-msg");
+  const txt = inp.value;
+  if (!txt.trim()) return;
+  inp.value = "";
+  sendPartnerMsg(txt);
+});
+
+$("#inp-partner-msg").addEventListener("keydown", e => {
+  if (e.key === "Enter") {
+    e.preventDefault();
+    $("#btn-send-msg").click();
+  }
+});
+
+$("#emoji-chips").addEventListener("click", e => {
+  const b = e.target.closest("[data-msg]");
+  if (!b) return;
+  sendPartnerMsg(b.dataset.msg);
 });
 
 $("#color-swatches").addEventListener("click", e => {

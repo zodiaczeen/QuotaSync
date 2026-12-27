@@ -1,6 +1,7 @@
 """Native Windows desktop notifications for QuotaSync (WinRT Toast + NotifyIcon fallback)."""
 from __future__ import annotations
 
+import base64
 import os
 import subprocess
 from xml.sax.saxutils import escape as xml_escape
@@ -56,9 +57,10 @@ try {{
 }}
 """
     flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    encoded_cmd = base64.b64encode(ps_script.encode("utf-16le")).decode("ascii")
     try:
         subprocess.Popen(
-            ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps_script],
+            ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-EncodedCommand", encoded_cmd],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             creationflags=flags,

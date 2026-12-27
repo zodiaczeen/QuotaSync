@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import sqlite3
 import subprocess
 from datetime import datetime, timezone
 from pathlib import Path
@@ -327,3 +328,39 @@ def backfill_conv_stats(brain_dir: Path | None = None) -> dict[str, dict[str, An
     """One-time numeric-only scan of all transcripts to compute user_msgs and error_steps per conv_id."""
     _, conv_deltas, _ = scan_local_transcripts_with_diagnostics({}, brain_dir=brain_dir)
     return conv_deltas
+
+
+def read_local_conversation_titles(db_path: Path | None = None) -> dict[str, dict[str, Any]]:
+    """Read ONLY conversation_id, title, last_modified_time, and not_fully_idle strictly read-only.
+
+    NEVER reads preview, raw_summary, or FTS message bodies. Titles remain 100% local and are
+    NEVER included in room sync payloads.
+    """
+    p = db_path or (Path.home() / ".gemini" / "antigravity" / "conversation_summaries.db")
+    if not p.is_file():
+        return {}
+    conn: sqlite3.Connection | None = None
+    try:
+        uri = f"file:{p.as_posix()}?mode=ro"
+        conn = sqlite3.connect(uri, uri=True, timeout=1.0)
+        rows = conn.execute(
+            "SELECT conversation_id, title, last_modified_time, not_fully_idle FROM conversation_summaries"
+        ).fetchall()
+        out: dict[str, dict[str, Any]] = {}
+        for cid, title, last_mod, not_idle in rows:
+            if not cid:
+                continue
+            out[str(cid)] = {
+                "title": str(title or "").strip()[:80],
+                "last_modified_time": str(last_mod or ""),
+                "not_fully_idle": bool(not_idle),
+            }
+        return out
+    except Exception:
+        return {}
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass

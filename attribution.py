@@ -15,6 +15,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+from collector import read_local_conversation_titles
 from crypto_sync import DEFAULT_RELAY_URL, INLINE_SAFE_BYTES, encrypt_payload, generate_room_code, normalize_room_code
 from version import APP_VERSION, GITHUB_REPO
 
@@ -143,6 +144,17 @@ class QuotaStore:
                 error_steps INTEGER NOT NULL DEFAULT 0,
                 last_ts REAL NOT NULL DEFAULT 0
             );
+
+            CREATE TABLE IF NOT EXISTS partner_messages (
+                msg_id TEXT PRIMARY KEY,
+                created_at REAL NOT NULL,
+                from_device TEXT NOT NULL,
+                from_name TEXT NOT NULL,
+                to_device TEXT NOT NULL DEFAULT '',
+                body TEXT NOT NULL,
+                notified INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE INDEX IF NOT EXISTS idx_pmsg_ts ON partner_messages(created_at);
             """
         )
         self.conn.commit()
@@ -479,6 +491,28 @@ class QuotaStore:
             (cutoff,),
         ).fetchall()
         pauses_out = [dict(r) for r in p_rows]
+        msg_cutoff = _now_ts() - 86400.0
+        m_rows = self.conn.execute(
+            """
+            SELECT msg_id, created_at, from_device, from_name, to_device, body
+            FROM partner_messages
+            WHERE created_at >= ?
+            ORDER BY created_at DESC
+            LIMIT 20
+            """,
+            (msg_cutoff,),
+        ).fetchall()
+        msgs_out = [
+            [
+                str(r["msg_id"]),
+                round(float(r["created_at"]), 1),
+                str(r["from_device"]),
+                str(r["from_name"]),
+                str(r["to_device"] or ""),
+                str(r["body"]),
+            ]
+            for r in reversed(m_rows)
+        ]
         return {
             "v": 1,
             "app_version": APP_VERSION,
@@ -490,6 +524,7 @@ class QuotaStore:
             "buckets": compact_buckets,
             "snaps": snaps,
             "pauses": pauses_out,
+            "messages": msgs_out,
         }
 
     def build_compact_sync_payload(
@@ -572,8 +607,80 @@ class QuotaStore:
             if isinstance(p, dict):
                 self.merge_pause_row(p)
 
+        for m in payload.get("messages") or []:
+            if not isinstance(m, list) or len(m) < 6:
+                continue
+            mid, cts, fdev, fname, tdev, body = m[:6]
+            mid_s = str(mid or "").strip()
+            body_s = str(body or "").strip()[:240]
+            fdev_s = str(fdev or "").strip()
+            if not mid_s or not body_s or not fdev_s:
+                continue
+            notified = 1 if fdev_s == local_dev else 0
+            self.conn.execute(
+                """
+                INSERT OR IGNORE INTO partner_messages
+                (msg_id, created_at, from_device, from_name, to_device, body, notified)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (mid_s, float(cts or _now_ts()), fdev_s, str(fname or "Partner")[:24], str(tdev or ""), body_s, notified),
+            )
+
         self.conn.commit()
         return True
+
+    def send_partner_message(self, body: str, to_device: str = "") -> dict[str, Any]:
+        clean = str(body or "").strip()[:240]
+        if not clean:
+            raise ValueError("Message cannot be empty.")
+        msg = {
+            "msg_id": uuid.uuid4().hex[:12],
+            "created_at": _now_ts(),
+            "from_device": self.get_cfg("device_id"),
+            "from_name": self.get_cfg("member_name"),
+            "to_device": str(to_device or ""),
+            "body": clean,
+            "notified": 1,
+        }
+        self.conn.execute(
+            """
+            INSERT INTO partner_messages(msg_id, created_at, from_device, from_name, to_device, body, notified)
+            VALUES (?, ?, ?, ?, ?, ?, 1)
+            """,
+            (msg["msg_id"], msg["created_at"], msg["from_device"], msg["from_name"], msg["to_device"], msg["body"]),
+        )
+        self.conn.commit()
+        msg["is_local"] = True
+        return msg
+
+    def get_recent_partner_messages(self, limit: int = 12) -> list[dict[str, Any]]:
+        local_dev = self.get_cfg("device_id")
+        rows = self.conn.execute(
+            "SELECT msg_id, created_at, from_device, from_name, to_device, body "
+            "FROM partner_messages ORDER BY created_at DESC LIMIT ?",
+            (int(limit),),
+        ).fetchall()
+        out = []
+        for r in rows:
+            d = dict(r)
+            d["is_local"] = (d["from_device"] == local_dev)
+            out.append(d)
+        return out
+
+    def pop_unnotified_partner_messages(self, max_age_secs: float = 3600.0) -> list[dict[str, Any]]:
+        local_dev = self.get_cfg("device_id")
+        rows = self.conn.execute(
+            "SELECT msg_id, created_at, from_device, from_name, to_device, body "
+            "FROM partner_messages WHERE from_device != ? AND notified = 0 ORDER BY created_at ASC",
+            (local_dev,),
+        ).fetchall()
+        if not rows:
+            return []
+        ids = [(r["msg_id"],) for r in rows]
+        self.conn.executemany("UPDATE partner_messages SET notified = 1 WHERE msg_id = ?", ids)
+        self.conn.commit()
+        cutoff = _now_ts() - max_age_secs
+        return [dict(r) for r in rows if float(r["created_at"]) >= cutoff]
 
     def set_pause_state(self, target_device_id: str, bucket_id: str, paused: bool, reason: str = "") -> dict[str, Any]:
         snap = self.conn.execute(
@@ -1245,7 +1352,14 @@ class QuotaStore:
             }
         return out
 
-    def _build_conversation_hotspots(self, t0: float, t1: float, limit: int = 6) -> list[dict[str, Any]]:
+    def _build_conversation_hotspots(
+        self,
+        t0: float,
+        t1: float,
+        limit: int = 6,
+        titles: dict[str, dict[str, Any]] | None = None,
+    ) -> list[dict[str, Any]]:
+        title_map = titles if titles is not None else {}
         rows = self.conn.execute(
             """
             SELECT l.conv_id,
@@ -1283,6 +1397,12 @@ class QuotaStore:
             user_msgs = int(r["user_msgs"] or 0)
             error_steps = int(r["error_steps"] or 0)
 
+            tot_t_row = self.conn.execute(
+                "SELECT COUNT(*) AS c FROM local_turns WHERE conv_id=?",
+                (cid,),
+            ).fetchone()
+            total_turns = int(tot_t_row["c"] or turns) if tot_t_row else turns
+
             top_m_row = self.conn.execute(
                 "SELECT model, SUM(weighted_cost) AS mwc FROM local_turns "
                 "WHERE conv_id=? AND ts >= ? AND ts < ? GROUP BY model ORDER BY mwc DESC LIMIT 1",
@@ -1296,7 +1416,8 @@ class QuotaStore:
             ).fetchone()
             turns_10m = int(t10_row["c"] or 0) if t10_row else 0
 
-            turn_ratio = round(turns / user_msgs, 1) if user_msgs > 0 else None
+            # Always divide all-time total_turns by all-time user_msgs (never mix 24h vs all-time)
+            turn_ratio = round(total_turns / user_msgs, 1) if user_msgs > 0 else None
             denom = in_tok + ca_tok
             cache_hit_pct = round((ca_tok / denom) * 100.0, 1) if denom > 0 else 0.0
             share_pct = round((wc / tot_wc) * 100.0, 1) if tot_wc > 0 else 0.0
@@ -1306,7 +1427,7 @@ class QuotaStore:
                 flags.append("critical_ctx")
             elif peak_ctx >= 150_000:
                 flags.append("high_ctx")
-            if turns_10m >= 40 or (turn_ratio is not None and turn_ratio >= 25.0 and turns >= 25):
+            if turns_10m >= 40 or (turn_ratio is not None and turn_ratio >= 25.0 and total_turns >= 25):
                 flags.append("tool_loop")
             if error_steps >= 10 and peak_ctx >= 100_000:
                 flags.append("error_churn")
@@ -1316,10 +1437,14 @@ class QuotaStore:
             if any(k in m_low for k in ("neon-high", "neon-xhigh", "opus")) and turns >= 20:
                 flags.append("heavy_model")
 
+            t_meta = title_map.get(cid) or {}
             out.append({
                 "conv_id": cid,
                 "short_id": cid[:8],
+                "title": str(t_meta.get("title") or ""),
+                "not_fully_idle": bool(t_meta.get("not_fully_idle")),
                 "turns": turns,
+                "total_turns": total_turns,
                 "user_msgs": user_msgs,
                 "turn_ratio": turn_ratio,
                 "peak_ctx": peak_ctx,
@@ -1338,10 +1463,145 @@ class QuotaStore:
             })
         return out
 
-    def get_burn_diagnostics(self, hours: int = 24) -> dict[str, Any]:
+    def _build_current_chat(
+        self,
+        now: float,
+        titles: dict[str, dict[str, Any]],
+    ) -> dict[str, Any] | None:
+        recent_rows = self.conn.execute(
+            "SELECT conv_id, MAX(ts) AS last_ts FROM local_turns GROUP BY conv_id ORDER BY last_ts DESC LIMIT 20"
+        ).fetchall()
+        if not recent_rows:
+            return None
+
+        chosen_cid = str(recent_rows[0]["conv_id"])
+        for r in recent_rows:
+            cid = str(r["conv_id"])
+            if (titles.get(cid) or {}).get("not_fully_idle"):
+                chosen_cid = cid
+                break
+
+        row = self.conn.execute(
+            """
+            SELECT l.conv_id,
+                   COUNT(*) AS total_turns,
+                   MAX(l.input_tokens + l.cache_tokens) AS peak_ctx,
+                   SUM(l.input_tokens) AS in_tok,
+                   SUM(l.cache_tokens) AS ca_tok,
+                   SUM(l.output_tokens) AS out_tok,
+                   SUM(l.weighted_cost) AS wc,
+                   MIN(l.ts) AS first_ts,
+                   MAX(l.ts) AS last_ts,
+                   COALESCE(c.user_msgs, 0) AS user_msgs,
+                   COALESCE(c.error_steps, 0) AS error_steps
+            FROM local_turns l
+            LEFT JOIN conv_stats c ON c.conv_id = l.conv_id
+            WHERE l.conv_id = ?
+            GROUP BY l.conv_id
+            """,
+            (chosen_cid,),
+        ).fetchone()
+        if not row:
+            return None
+
+        total_turns = int(row["total_turns"] or 0)
+        peak_ctx = int(row["peak_ctx"] or 0)
+        in_tok = int(row["in_tok"] or 0)
+        ca_tok = int(row["ca_tok"] or 0)
+        out_tok = int(row["out_tok"] or 0)
+        user_msgs = int(row["user_msgs"] or 0)
+        error_steps = int(row["error_steps"] or 0)
+
+        top_m_row = self.conn.execute(
+            "SELECT model FROM local_turns WHERE conv_id=? ORDER BY ts DESC LIMIT 1",
+            (chosen_cid,),
+        ).fetchone()
+        top_model = str(top_m_row["model"]) if top_m_row else ""
+
+        t10_row = self.conn.execute(
+            "SELECT COUNT(*) AS c FROM local_turns WHERE conv_id=? AND ts >= ?",
+            (chosen_cid, now - 600.0),
+        ).fetchone()
+        turns_10m = int(t10_row["c"] or 0) if t10_row else 0
+
+        turn_ratio = round(total_turns / user_msgs, 1) if user_msgs > 0 else None
+        denom = in_tok + ca_tok
+        cache_hit_pct = round((ca_tok / denom) * 100.0, 1) if denom > 0 else 0.0
+
+        flags: list[str] = []
+        actions: list[dict[str, str]] = []
+        if peak_ctx >= 250_000:
+            flags.append("critical_ctx")
+            actions.append({
+                "severity": "critical",
+                "text": f"Context is {peak_ctx // 1000}K -> run /compact or start a new chat immediately.",
+            })
+        elif peak_ctx >= 150_000:
+            flags.append("high_ctx")
+            actions.append({
+                "severity": "warn",
+                "text": f"Context is {peak_ctx // 1000}K -> consider running /compact or opening a fresh chat.",
+            })
+        if turns_10m >= 40 or (turn_ratio is not None and turn_ratio >= 25.0 and total_turns >= 25):
+            flags.append("tool_loop")
+            actions.append({
+                "severity": "critical",
+                "text": f"Possible tool loop: {turns_10m} turns in 10m ({turn_ratio or '?'}x ratio) -> check active retries.",
+            })
+        if error_steps >= 10 and peak_ctx >= 100_000:
+            flags.append("error_churn")
+            actions.append({
+                "severity": "warn",
+                "text": f"{error_steps} failed steps inside a {peak_ctx // 1000}K context -> pause & fix the root error.",
+            })
+        if cache_hit_pct < 50.0 and peak_ctx >= 100_000 and total_turns >= 5:
+            flags.append("cache_miss")
+            actions.append({
+                "severity": "warn",
+                "text": f"Low cache hit ({cache_hit_pct:.0f}%) -> full input billing (~10x cost). Avoid switching models mid-thread.",
+            })
+        m_low = top_model.lower()
+        if any(k in m_low for k in ("neon-high", "neon-xhigh", "opus")) and total_turns >= 10:
+            flags.append("heavy_model")
+            actions.append({
+                "severity": "warn",
+                "text": f"{top_model} selected -> switch to Medium/Helium for routine edits to stretch quota.",
+            })
+        if not actions:
+            actions.append({
+                "severity": "ok",
+                "text": "Healthy — context size, turn rate, and cache hit rate look good.",
+            })
+
+        t_meta = titles.get(chosen_cid) or {}
+        return {
+            "conv_id": chosen_cid,
+            "short_id": chosen_cid[:8],
+            "title": str(t_meta.get("title") or ""),
+            "not_fully_idle": bool(t_meta.get("not_fully_idle")),
+            "top_model": top_model,
+            "user_msgs": user_msgs,
+            "total_turns": total_turns,
+            "turn_ratio": turn_ratio,
+            "peak_ctx": peak_ctx,
+            "cache_hit_pct": cache_hit_pct,
+            "error_steps": error_steps,
+            "turns_last_10m": turns_10m,
+            "last_ts": float(row["last_ts"] or 0.0),
+            "flags": flags,
+            "actions": actions,
+        }
+
+    def get_burn_diagnostics(
+        self,
+        hours: int = 24,
+        titles: dict[str, dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
         now = _now_ts()
+        title_map = titles if titles is not None else read_local_conversation_titles()
         t0 = now - hours * 3600.0
-        hotspots = self._build_conversation_hotspots(t0, now, limit=6)
+        hotspots = self._build_conversation_hotspots(t0, now, limit=6, titles=title_map)
+        current_chat = self._build_current_chat(now, title_map)
         burn_rates = self._compute_burn_rates(now)
         model_breakdown = self._model_breakdown_in_range(t0, now)
         warnings: list[dict[str, Any]] = []
@@ -1422,6 +1682,7 @@ class QuotaStore:
 
         return {
             "window_hours": hours,
+            "current_chat": current_chat,
             "hotspots": hotspots,
             "burn_rates": burn_rates,
             "model_breakdown": model_breakdown,
@@ -1474,5 +1735,6 @@ class QuotaStore:
             "agy_status": agy_status,
             "active_pauses": self.get_active_pauses(),
             "alerts": self.get_recent_alerts(10),
+            "partner_messages": self.get_recent_partner_messages(12),
             "diagnostics": self.get_burn_diagnostics(24),
         }

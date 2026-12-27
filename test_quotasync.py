@@ -17,6 +17,7 @@ from attribution import QuotaStore
 from collector import (
     classify_model,
     compute_turn_cost,
+    read_local_conversation_titles,
     scan_local_transcripts,
     scan_local_transcripts_with_diagnostics,
     surface_label_for_subdir,
@@ -680,6 +681,110 @@ class TestV14DiagnosticsAndReports(unittest.TestCase):
 
             me.close()
             gf.close()
+
+
+class TestV141CurrentChatAndMessaging(unittest.TestCase):
+    def test_read_local_conversation_titles_readonly_and_privacy(self) -> None:
+        import sqlite3
+        with tempfile.TemporaryDirectory() as td:
+            db_p = Path(td) / "conversation_summaries.db"
+            c = sqlite3.connect(str(db_p))
+            c.execute(
+                "CREATE TABLE conversation_summaries ("
+                "conversation_id TEXT PRIMARY KEY, title TEXT, preview TEXT, last_modified_time TEXT, not_fully_idle INTEGER)"
+            )
+            c.execute(
+                "INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?)",
+                ("conv_abc123", "My Private Title", "SECRET_PREVIEW_NEVER_READ", "2026-12-27T05:00:00Z", 1),
+            )
+            c.commit()
+            c.close()
+
+            titles = read_local_conversation_titles(db_p)
+            self.assertEqual(titles["conv_abc123"]["title"], "My Private Title")
+            self.assertTrue(titles["conv_abc123"]["not_fully_idle"])
+            self.assertNotIn("SECRET_PREVIEW_NEVER_READ", json.dumps(titles))
+
+            # Ensure room sync payload NEVER transmits local chat titles
+            store = QuotaStore(Path(td) / "sync.db")
+            now = time.time()
+            store.record_local_turns([{
+                "conv_id": "conv_abc123", "step_index": 1, "ts": now, "group": "gemini",
+                "model": "gemini-4-neon-high", "tier": "Gemini Neon",
+                "input_tokens": 1000, "cache_tokens": 0, "output_tokens": 100, "weighted_cost": 5000.0,
+            }])
+            payload_json = json.dumps(store.build_sync_payload())
+            store.close()
+            self.assertNotIn("My Private Title", payload_json)
+            self.assertNotIn("SECRET_PREVIEW_NEVER_READ", payload_json)
+
+    def test_current_chat_diagnostics_and_ratio_scope(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            store = QuotaStore(Path(td) / "cur.db")
+            now = time.time()
+            turns = []
+            # 10 older turns (>48h ago) + 1 recent turn = 11 total turns; user_msgs=2 -> ratio MUST be 5.5 (not 0.5)
+            for i in range(10):
+                turns.append({
+                    "conv_id": "chat_ratio_1", "step_index": i + 1, "ts": now - (3 * 86400) + i * 10, "group": "gemini",
+                    "model": "gemini-4-neon-high", "tier": "Gemini Neon",
+                    "input_tokens": 50000, "cache_tokens": 120000, "output_tokens": 200, "weighted_cost": 80000.0,
+                })
+            turns.append({
+                "conv_id": "chat_ratio_1", "step_index": 11, "ts": now - 30, "group": "gemini",
+                "model": "gemini-4-neon-high", "tier": "Gemini Neon",
+                "input_tokens": 50000, "cache_tokens": 120000, "output_tokens": 200, "weighted_cost": 80000.0,
+            })
+            store.record_local_turns(turns)
+            store.record_conv_deltas({"chat_ratio_1": {"user_msgs": 2, "error_steps": 0, "last_ts": now - 30}})
+
+            titles = {"chat_ratio_1": {"title": "QuotaSync Tuning", "not_fully_idle": True, "last_modified_time": ""}}
+            diag = store.get_burn_diagnostics(24, titles=titles)
+            store.close()
+
+            cc = diag["current_chat"]
+            self.assertIsNotNone(cc)
+            self.assertEqual(cc["conv_id"], "chat_ratio_1")
+            self.assertEqual(cc["title"], "QuotaSync Tuning")
+            self.assertTrue(cc["not_fully_idle"])
+            self.assertEqual(cc["total_turns"], 11)
+            self.assertAlmostEqual(cc["turn_ratio"], 5.5, places=1)
+            self.assertTrue(any("170K" in a["text"] or "/compact" in a["text"] for a in cc["actions"]))
+            # Hotspot also reports aligned ratio
+            self.assertAlmostEqual(diag["hotspots"][0]["turn_ratio"], 5.5, places=1)
+
+    def test_partner_message_e2e_sync_and_toast(self) -> None:
+        room = generate_room_code()
+        with tempfile.TemporaryDirectory() as td:
+            me = QuotaStore(Path(td) / "me.db")
+            gf = QuotaStore(Path(td) / "gf.db")
+            me.update_settings({"member_name": "Ayush", "room_code": room})
+            gf.update_settings({"member_name": "Sakshi", "room_code": room})
+
+            me.send_partner_message("Hey ❤️ pause?")
+            compact = me.build_compact_sync_payload(room, lookback_days=2, max_bytes=INLINE_SAFE_BYTES)
+            self.assertTrue(gf.merge_remote_payload(compact))
+
+            engine = SyncEngine(gf)
+            toasts: list[tuple[str, str]] = []
+            with mock.patch("server.send_windows_toast", side_effect=lambda t, b: toasts.append((t, b))):
+                engine._evaluate_alerts_and_pauses()
+                engine._evaluate_alerts_and_pauses()  # must NOT duplicate toast!
+
+            self.assertEqual(len(toasts), 1)
+            self.assertIn("Ayush", toasts[0][0])
+            self.assertEqual(toasts[0][1], "Hey ❤️ pause?")
+            self.assertEqual(gf.get_recent_partner_messages(5)[0]["body"], "Hey ❤️ pause?")
+            me.close()
+            gf.close()
+
+    def test_ui_contains_v141_elements(self) -> None:
+        html = (Path(__file__).resolve().parent / "ui" / "index.html").read_text(encoding="utf-8")
+        self.assertIn('id="card-partner-msg"', html)
+        self.assertIn('id="inp-partner-msg"', html)
+        self.assertIn('id="btn-send-msg"', html)
+        self.assertIn('id="diag-tabs"', html)
+        self.assertIn("Current Chat", html)
 
 
 if __name__ == "__main__":

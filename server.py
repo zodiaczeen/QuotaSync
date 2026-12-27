@@ -237,8 +237,8 @@ class SyncEngine:
                     self._scan_transcripts()
                 if now - self._last_agy >= 60.0:
                     self._poll_agy()
-                if now - self._last_sync >= 45.0:
-                    self._room_sync(force_push=self._dirty_push and (now - float(self.sync_status["last_push"]) >= 30.0))
+                if now - self._last_sync >= 15.0:
+                    self._room_sync(force_push=self._dirty_push and (now - float(self.sync_status["last_push"]) >= 10.0))
                 if now - self._last_pdf_gen >= 600.0:
                     self._maybe_auto_pdf(force=False)
                 if now - self._last_update_check >= 300.0:
@@ -358,6 +358,10 @@ class SyncEngine:
                 body = f"{w.get('detail', '')} {w.get('recommendation', '')}".strip()
                 if self.store.record_alert_once(akey, wcode, title, body) and alert_enabled:
                     toasts.append((title, body))
+
+            # Deliver newly received direct partner text / emoji messages
+            for pm in self.store.pop_unnotified_partner_messages(max_age_secs=3600.0):
+                toasts.append((f"QuotaSync: {pm['from_name']}", pm["body"]))
 
         for t, b in toasts:
             send_windows_toast(t, b)
@@ -685,6 +689,23 @@ def make_server(engine: SyncEngine, port: int = 0, on_shutdown=None) -> Threadin
                 if path == "/api/alerts/test":
                     send_windows_toast("QuotaSync Test Alert", "Windows desktop notifications are working!")
                     self._send_json({"ok": True})
+                    return
+                if path == "/api/message":
+                    body = self._read_json()
+                    text = str(body.get("body") or "").strip()
+                    to_dev = str(body.get("to_device") or "")
+                    if not text:
+                        self._send_json({"error": "Message cannot be empty."}, status=400)
+                        return
+                    with engine.lock:
+                        engine.store.send_partner_message(text, to_dev)
+                        engine._dirty_push = True
+                    threading.Thread(
+                        target=engine._room_sync,
+                        kwargs={"force_push": True, "full_backfill": False},
+                        daemon=True,
+                    ).start()
+                    self._send_json(engine.get_state())
                     return
                 self.send_error(404)
             except Exception as exc:
