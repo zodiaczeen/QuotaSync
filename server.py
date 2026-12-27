@@ -22,7 +22,7 @@ from collector import (
     scan_local_transcripts_with_diagnostics,
 )
 from crypto_sync import INLINE_SAFE_BYTES, RoomSyncClient, generate_room_code
-from notifier import send_windows_toast
+from notifier import bring_quotasync_to_front, send_windows_toast
 from pdf_report import REPORT_NAME_RE, generate_daily_pdf, list_saved_reports, reports_dir
 from updater import check_github_update, download_and_apply_update, is_newer
 from version import APP_VERSION, GITHUB_REPO
@@ -305,27 +305,33 @@ class SyncEngine:
 
     def _evaluate_alerts_and_pauses(self) -> None:
         toasts: list[tuple[str, str]] = []
+        focus_window = False
         with self.lock:
             settings = self.store.get_settings()
             threshold = float(settings["alert_threshold_pct"])
             alert_enabled = bool(settings["alert_enabled"])
             auto_pause = bool(settings["auto_pause_on_limit"])
-            active_keys = {(p["target_device_id"], p["bucket_id"]) for p in self.store.get_active_pauses()}
+            active_pauses = self.store.get_active_pauses()
+            active_keys = {(p["target_device_id"], p["bucket_id"]) for p in active_pauses}
+            win_cache: dict[str, dict[str, Any]] = {}
 
             for bid in ("gemini-5h", "gemini-weekly", "3p-5h", "3p-weekly"):
                 win = self.store.compute_window_attribution(bid)
                 if not win.get("available"):
                     continue
+                win_cache[bid] = win
                 rtime = win.get("reset_time") or "active"
                 wlabel = WINDOW_LABELS.get(bid, bid)
                 for m in win.get("members") or []:
                     if m.get("is_local"):
                         continue
                     used = float(m.get("used_pct") or 0.0)
-                    if used >= threshold:
-                        akey = f"threshold:{bid}:{rtime}:{m['device_id']}:{int(threshold)}"
+                    extra_allowed = self.store.get_granted_extra_pct(m["device_id"], bid, rtime)
+                    eff_threshold = threshold + extra_allowed
+                    if used >= eff_threshold and eff_threshold <= 100.0:
+                        akey = f"threshold:{bid}:{rtime}:{m['device_id']}:{int(eff_threshold)}"
                         title = f"QuotaSync: {m['name']} used {used:.1f}%"
-                        body = f"{m['name']} crossed your {int(threshold)}% limit on {wlabel} ({win['remaining_pct']:.1f}% left)."
+                        body = f"{m['name']} crossed the {int(eff_threshold)}% limit on {wlabel} ({win['remaining_pct']:.1f}% left)."
                         if self.store.record_alert_once(akey, "threshold", title, body) and alert_enabled:
                             toasts.append((title, body))
                         if auto_pause and (m["device_id"], bid) not in active_keys:
@@ -333,19 +339,63 @@ class SyncEngine:
                                 m["device_id"],
                                 bid,
                                 True,
-                                f"Auto-paused: exceeded {int(threshold)}% fair-share limit",
+                                f"Auto-paused: exceeded {int(eff_threshold)}% fair-share limit",
                             )
                             active_keys.add((m["device_id"], bid))
                             self._dirty_push = True
 
             for p in self.store.get_active_pauses():
+                wlabel = WINDOW_LABELS.get(p["bucket_id"], p["bucket_id"])
                 if p.get("is_local_target"):
-                    wlabel = WINDOW_LABELS.get(p["bucket_id"], p["bucket_id"])
                     akey = f"paused_me:{p['bucket_id']}:{p['reset_time']}:{int(p['updated_at'])}"
                     title = "QuotaSync: Fair-Share Limit Reached"
                     body = f"{p['set_by_name']} paused {wlabel} until quota reset. {p['reason']}".strip()
-                    if self.store.record_alert_once(akey, "paused", title, body) and alert_enabled:
-                        toasts.append((title, body))
+                    if self.store.record_alert_once(akey, "paused", title, body):
+                        if alert_enabled:
+                            toasts.append((title, body))
+                        focus_window = True
+
+                # Paused-activity escalation: alert BOTH PCs if paused user keeps sending turns!
+                win = win_cache.get(p["bucket_id"])
+                if win:
+                    target_m = next((m for m in (win.get("members") or []) if m["device_id"] == p["target_device_id"]), None)
+                    if target_m:
+                        base_turns = int(p.get("baseline_turns") or 0)
+                        base_pct = float(p.get("baseline_pct") or 0.0)
+                        extra_turns = int(target_m.get("turns") or 0) - base_turns
+                        extra_pct = max(0.0, float(target_m.get("used_pct") or 0.0) - base_pct)
+                        if extra_turns > 0:
+                            step_bucket = 1 if extra_turns < 5 else (extra_turns // 5 + 1)
+                            ekey = f"paused_act:{p['bucket_id']}:{p['reset_time']}:{p['target_device_id']}:{int(p['updated_at'])}:{step_bucket}"
+                            etitle = f"Activity Detected While Paused ({p['target_name']})"
+                            ebody = f"{p['target_name']} sent +{extra_turns} turns (+{extra_pct:.1f}%) on {wlabel} while paused."
+                            if self.store.record_alert_once(ekey, "paused_activity", etitle, ebody):
+                                toasts.append((etitle, ebody))
+                                if p.get("is_local_target"):
+                                    focus_window = True
+
+            # Quota request & approval notifications
+            for qr in self.store.get_active_quota_requests():
+                wlabel = WINDOW_LABELS.get(qr["bucket_id"], qr["bucket_id"])
+                if qr["status"] == "pending" and not qr.get("is_local_requester"):
+                    qkey = f"qreq_in:{qr['req_id']}"
+                    qtitle = f"QuotaSync: {qr['requester_name']} Requests Extra Quota"
+                    qbody = f"{wlabel}: {qr['note'] or 'Requesting approval to continue using quota.'}"
+                    if self.store.record_alert_once(qkey, "quota_request", qtitle, qbody):
+                        toasts.append((qtitle, qbody))
+                elif qr["status"] in ("approved_15", "approved_reset", "denied") and qr.get("is_local_requester"):
+                    dkey = f"qreq_dec:{qr['req_id']}:{qr['status']}:{int(qr['updated_at'])}"
+                    if qr["status"] == "approved_15":
+                        dtitle = f"QuotaSync: {qr['decided_by_name']} Allowed +15%"
+                        dbody = f"Extra +15% approved on {wlabel}. You can continue!"
+                    elif qr["status"] == "approved_reset":
+                        dtitle = f"QuotaSync: {qr['decided_by_name']} Allowed Until Reset"
+                        dbody = f"{wlabel} pause lifted until quota reset."
+                    else:
+                        dtitle = f"QuotaSync: {qr['decided_by_name']} Kept Quota Paused"
+                        dbody = f"Please wait until {wlabel} resets."
+                    if self.store.record_alert_once(dkey, "quota_decision", dtitle, dbody):
+                        toasts.append((dtitle, dbody))
 
             # Proactive local burn-diagnostic alerts (zero chat text)
             diag = self.store.get_burn_diagnostics(24)
@@ -368,6 +418,8 @@ class SyncEngine:
 
         for t, b in toasts:
             send_windows_toast(t, b)
+        if focus_window:
+            bring_quotasync_to_front()
 
     def _room_sync(self, force_push: bool = False, full_backfill: bool = False) -> None:
         settings = self.store.get_settings()
@@ -723,6 +775,37 @@ def make_server(engine: SyncEngine, port: int = 0, on_shutdown=None) -> Threadin
                             kwargs={"force_push": True, "full_backfill": False},
                             daemon=True,
                         ).start()
+                    self._send_json(engine.get_state())
+                    return
+                if path == "/api/quota-request":
+                    body = self._read_json()
+                    bid = str(body.get("bucket_id") or "gemini-5h")
+                    note = str(body.get("note") or "")
+                    with engine.lock:
+                        engine.store.create_quota_request(bid, note)
+                        engine._dirty_push = True
+                    threading.Thread(
+                        target=engine._room_sync,
+                        kwargs={"force_push": True, "full_backfill": False},
+                        daemon=True,
+                    ).start()
+                    self._send_json(engine.get_state())
+                    return
+                if path == "/api/quota-request/decide":
+                    body = self._read_json()
+                    rid = str(body.get("req_id") or "")
+                    dec = str(body.get("decision") or "")
+                    if not rid or not dec:
+                        self._send_json({"error": "Missing req_id or decision"}, status=400)
+                        return
+                    with engine.lock:
+                        engine.store.decide_quota_request(rid, dec)
+                        engine._dirty_push = True
+                    threading.Thread(
+                        target=engine._room_sync,
+                        kwargs={"force_push": True, "full_backfill": False},
+                        daemon=True,
+                    ).start()
                     self._send_json(engine.get_state())
                     return
                 self.send_error(404)

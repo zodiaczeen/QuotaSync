@@ -183,6 +183,34 @@
   .notif-badge { display: inline-flex; align-items: center; gap: 5px; font-size: 10.5px; font-weight: 700; padding: 2px 8px; border-radius: 999px; border: 1px solid var(--card-border); }
   .notif-badge.on { background: rgba(61,232,143,0.12); border-color: rgba(61,232,143,0.35); color: #9ef7c6; }
   .notif-badge.off { background: rgba(255,170,66,0.12); border-color: rgba(255,170,66,0.35); color: #ffd9a8; }
+  .lock-overlay {
+    position: fixed; inset: 0; z-index: 9999;
+    background: rgba(5, 9, 16, 0.88); backdrop-filter: blur(14px);
+    display: flex; align-items: center; justify-content: center; padding: 20px;
+  }
+  .lock-card {
+    max-width: 520px; width: 100%; border-radius: 18px; padding: 26px 28px;
+    background: rgba(16, 24, 38, 0.96); border: 1px solid rgba(255, 107, 107, 0.45);
+    box-shadow: 0 24px 70px rgba(0, 0, 0, 0.7), 0 0 40px rgba(255, 107, 107, 0.14);
+    text-align: center;
+  }
+  .lock-pill {
+    display: inline-block; padding: 4px 12px; border-radius: 999px; font-size: 11px; font-weight: 800;
+    letter-spacing: 0.06em; text-transform: uppercase;
+    background: rgba(255, 107, 107, 0.18); border: 1px solid rgba(255, 107, 107, 0.45); color: #ffb3b3;
+    margin-bottom: 12px;
+  }
+  .lock-card h2 { font-size: 22px; font-weight: 900; margin-bottom: 8px; color: #fff; }
+  .lock-card p { font-size: 13px; color: #c7d9f0; margin-bottom: 12px; }
+  .lock-timer {
+    font-size: 16px; font-weight: 800; color: var(--cyan);
+    padding: 9px 14px; border-radius: 10px; background: rgba(56, 232, 255, 0.08);
+    border: 1px solid rgba(56, 232, 255, 0.25); margin: 12px 0 16px;
+  }
+  .lock-escalation {
+    padding: 9px 12px; border-radius: 10px; margin-bottom: 14px; font-size: 12.5px; font-weight: 700;
+    background: rgba(255, 107, 107, 0.18); border: 1px solid rgba(255, 107, 107, 0.5); color: #ffd4d4;
+  }
 
   /* Chart */
   .chart-wrap { width: 100%; overflow: hidden; }
@@ -248,6 +276,7 @@
   </header>
 
   <div id="update-banner" class="banner ok" hidden></div>
+  <div id="request-banner" class="banner" style="background:rgba(168,130,255,0.14);border-color:rgba(168,130,255,0.48);color:#ebdfff" hidden></div>
   <div id="notif-perm-banner" class="banner" style="background:rgba(56,232,255,0.09);border-color:rgba(56,232,255,0.35);color:#d7f6ff" hidden></div>
   <div id="pause-banner" class="banner" style="background:rgba(255,107,107,0.14);border-color:rgba(255,107,107,0.45);color:#ffd4d4" hidden></div>
   <div id="alert-banner" class="banner" hidden></div>
@@ -472,6 +501,24 @@
 </div>
 
 <div class="toast" id="toast"></div>
+
+<div id="pause-lock-overlay" class="lock-overlay" hidden>
+  <div class="lock-card">
+    <div class="lock-pill">Fair-Share Limit Reached</div>
+    <h2>Waiting for Partner Approval</h2>
+    <p id="lock-detail"></p>
+    <div class="lock-timer" id="lock-countdown"></div>
+    <div class="lock-escalation" id="lock-escalation" hidden></div>
+    <div id="lock-request-box">
+      <div class="inline" style="margin-bottom:10px">
+        <input class="input" id="inp-req-note" maxlength="140" placeholder="Optional note (e.g. finishing a bug fix, need +15%)">
+      </div>
+      <button type="button" class="btn" id="btn-request-extra" style="width:100%;padding:10px 14px;font-size:13.5px">Request Extra Quota</button>
+    </div>
+    <div id="lock-pending-box" class="diag-warn" style="text-align:left;margin-top:8px" hidden></div>
+    <div id="lock-denied-box" class="diag-warn crit" style="text-align:left;margin-top:8px" hidden></div>
+  </div>
+</div>
 
 <script>
 const $ = s => document.querySelector(s);
@@ -799,6 +846,89 @@ function renderPauseAndAlerts(st) {
     pBanner.innerHTML = `<span><strong>Fair-Share Quota Paused Until Reset</strong> &mdash; ${esc(myPause.set_by_name)} paused <strong>${esc(winNames[myPause.bucket_id] || myPause.bucket_id)}</strong>. ${myPause.reason ? esc(myPause.reason) + " &middot; " : ""}<strong>${esc(fmtCountdown(myPause.reset_ts))}</strong> (${esc(fmtLocalTime(myPause.reset_ts))})</span>`;
   } else {
     pBanner.hidden = true;
+  }
+
+  // Full-screen Fair-Share Lock Overlay (User 1 waiting for User 2 approval)
+  const overlay = $("#pause-lock-overlay");
+  if (overlay) {
+    if (myPause) {
+      overlay.hidden = false;
+      overlay.dataset.bucketId = myPause.bucket_id;
+      const wlabel = winNames[myPause.bucket_id] || myPause.bucket_id;
+      $("#lock-detail").innerHTML = `<strong>${esc(myPause.set_by_name)}</strong> paused <strong>${esc(wlabel)}</strong>. ${myPause.reason ? esc(myPause.reason) : "Please wait until reset or request extra quota below."}`;
+      $("#lock-countdown").textContent = `${fmtCountdown(myPause.reset_ts)}  (${fmtLocalTime(myPause.reset_ts)})`;
+
+      // Check paused-activity escalation
+      const win = st.windows?.[myPause.bucket_id];
+      const meMem = (win?.members || []).find(m => m.is_local);
+      const extraTurns = meMem ? Math.max(0, Number(meMem.turns || 0) - Number(myPause.baseline_turns || 0)) : 0;
+      const extraPct = meMem ? Math.max(0, Number(meMem.used_pct || 0) - Number(myPause.baseline_pct || 0)) : 0;
+      const escBox = $("#lock-escalation");
+      if (extraTurns > 0) {
+        escBox.hidden = false;
+        escBox.textContent = `Activity detected while paused: +${extraTurns} turns (+${extraPct.toFixed(1)}%) — both PCs have been alerted.`;
+      } else {
+        escBox.hidden = true;
+      }
+
+      const myReqs = (st.quota_requests || []).filter(r => r.is_local_requester && r.bucket_id === myPause.bucket_id);
+      const pendingReq = myReqs.find(r => r.status === "pending");
+      const deniedReq = !pendingReq ? myReqs.find(r => r.status === "denied") : null;
+      $("#lock-request-box").hidden = Boolean(pendingReq);
+      const pendBox = $("#lock-pending-box");
+      if (pendingReq) {
+        pendBox.hidden = false;
+        pendBox.innerHTML = `<strong>Request Sent!</strong> Waiting for <strong>${esc(myPause.set_by_name)}</strong> to choose Allow +15%, Allow Until Reset, or Keep Paused.${pendingReq.note ? `<small>Note: "${esc(pendingReq.note)}"</small>` : ""}`;
+      } else {
+        pendBox.hidden = true;
+      }
+      const denBox = $("#lock-denied-box");
+      if (deniedReq) {
+        denBox.hidden = false;
+        denBox.innerHTML = `<strong>${esc(deniedReq.decided_by_name || "Partner")} kept quota paused</strong> (${fmtAgo(deniedReq.updated_at)}). You can wait for reset or send another request.`;
+      } else {
+        denBox.hidden = true;
+      }
+    } else {
+      overlay.hidden = true;
+    }
+  }
+
+  // Incoming Quota Request Approval Banner (for User 2)
+  const reqBanner = $("#request-banner");
+  if (reqBanner) {
+    const incoming = (st.quota_requests || []).find(r => !r.is_local_requester && r.status === "pending");
+    if (incoming) {
+      const wlabel = winNames[incoming.bucket_id] || incoming.bucket_id;
+      reqBanner.hidden = false;
+      reqBanner.innerHTML = `
+        <span><strong>${esc(incoming.requester_name)} requested extra quota</strong> on <strong>${esc(wlabel)}</strong>${incoming.note ? `: &ldquo;${esc(incoming.note)}&rdquo;` : ""}</span>
+        <div class="inline" style="flex-wrap:wrap">
+          <button type="button" class="btn" style="border-color:rgba(61,232,143,0.5);background:rgba(61,232,143,0.18)" data-decide-req="${esc(incoming.req_id)}" data-decision="approved_15">Allow +15%</button>
+          <button type="button" class="btn" data-decide-req="${esc(incoming.req_id)}" data-decision="approved_reset">Allow Until Reset</button>
+          <button type="button" class="btn btn-ghost" style="border-color:rgba(255,107,107,0.45);color:#ffd0d0" data-decide-req="${esc(incoming.req_id)}" data-decision="denied">Keep Paused</button>
+        </div>
+      `;
+      reqBanner.querySelectorAll("[data-decide-req]").forEach(btn => {
+        btn.addEventListener("click", async () => {
+          btn.disabled = true;
+          const r = await fetch("/api/quota-request/decide", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ req_id: btn.dataset.decideReq, decision: btn.dataset.decision }),
+          });
+          if (r.ok) {
+            renderAll(await r.json());
+            const msgMap = { approved_15: "Allowed +15% extra quota!", approved_reset: "Allowed until quota reset!", denied: "Kept partner paused until reset." };
+            toast(msgMap[btn.dataset.decision] || "Decision sent!");
+          } else {
+            btn.disabled = false;
+          }
+        });
+      });
+    } else {
+      reqBanner.hidden = true;
+    }
   }
 
   const alerts = st.alerts || [];
@@ -1489,6 +1619,28 @@ $("#btn-test-toast").addEventListener("click", async () => {
   if (r.ok) toast("Sent Windows test notification!");
 });
 
+$("#btn-request-extra").addEventListener("click", async () => {
+  const overlay = $("#pause-lock-overlay");
+  const bid = overlay?.dataset?.bucketId || "gemini-5h";
+  const note = ($("#inp-req-note")?.value || "").trim();
+  const btn = $("#btn-request-extra");
+  btn.disabled = true;
+  try {
+    const r = await fetch("/api/quota-request", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ bucket_id: bid, note }),
+    });
+    if (r.ok) {
+      if ($("#inp-req-note")) $("#inp-req-note").value = "";
+      renderAll(await r.json());
+      toast("Extra quota request sent to your partner!");
+    }
+  } finally {
+    btn.disabled = false;
+  }
+});
+
 window.addEventListener("focus", flushSeenPartnerMessages);
 document.addEventListener("visibilitychange", flushSeenPartnerMessages);
 window.addEventListener("pagehide", () => {
@@ -1502,7 +1654,10 @@ setInterval(() => {
     renderUpdateBanner();
   }
   if (STATE?.active_pauses?.some(p => p.is_local_target)) {
-    renderPauseAndAlerts(STATE);
+    const myP = STATE.active_pauses.find(p => p.is_local_target);
+    if (myP && $("#lock-countdown")) {
+      $("#lock-countdown").textContent = `${fmtCountdown(myP.reset_ts)}  (${fmtLocalTime(myP.reset_ts)})`;
+    }
   }
 }, 1000);
 </script>

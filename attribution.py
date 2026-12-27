@@ -163,12 +163,34 @@ class QuotaStore:
                 seen_at REAL NOT NULL DEFAULT 0,
                 PRIMARY KEY (msg_id, device_id)
             );
+
+            CREATE TABLE IF NOT EXISTS quota_requests (
+                req_id TEXT PRIMARY KEY,
+                requester_device_id TEXT NOT NULL,
+                requester_name TEXT NOT NULL,
+                bucket_id TEXT NOT NULL,
+                reset_time TEXT NOT NULL,
+                reset_ts REAL,
+                note TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'pending',
+                granted_extra_pct REAL NOT NULL DEFAULT 0.0,
+                decided_by_device TEXT NOT NULL DEFAULT '',
+                decided_by_name TEXT NOT NULL DEFAULT '',
+                created_at REAL NOT NULL,
+                updated_at REAL NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_qreq_ts ON quota_requests(updated_at);
             """
         )
-        try:
-            cur.execute("ALTER TABLE devices ADD COLUMN notif_status TEXT NOT NULL DEFAULT ''")
-        except sqlite3.OperationalError:
-            pass
+        for alter_sql in (
+            "ALTER TABLE devices ADD COLUMN notif_status TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE pause_states ADD COLUMN baseline_pct REAL NOT NULL DEFAULT 0.0",
+            "ALTER TABLE pause_states ADD COLUMN baseline_turns INTEGER NOT NULL DEFAULT 0",
+        ):
+            try:
+                cur.execute(alter_sql)
+            except sqlite3.OperationalError:
+                pass
         self.conn.commit()
         self._ensure_defaults()
 
@@ -508,13 +530,26 @@ class QuotaStore:
                 ])
         p_rows = self.conn.execute(
             """
-            SELECT target_device_id, bucket_id, reset_time, reset_ts, paused, reason, set_by_device, set_by_name, updated_at
+            SELECT target_device_id, bucket_id, reset_time, reset_ts, paused, reason,
+                   set_by_device, set_by_name, updated_at, baseline_pct, baseline_turns
             FROM pause_states
             WHERE updated_at >= ?
             """,
             (cutoff,),
         ).fetchall()
         pauses_out = [dict(r) for r in p_rows]
+        req_rows = self.conn.execute(
+            """
+            SELECT req_id, requester_device_id, requester_name, bucket_id, reset_time, reset_ts,
+                   note, status, granted_extra_pct, decided_by_device, decided_by_name, created_at, updated_at
+            FROM quota_requests
+            WHERE updated_at >= ?
+            ORDER BY updated_at DESC
+            LIMIT 15
+            """,
+            (cutoff,),
+        ).fetchall()
+        reqs_out = [dict(r) for r in req_rows]
         msg_cutoff = _now_ts() - 86400.0
         m_rows = self.conn.execute(
             """
@@ -568,6 +603,7 @@ class QuotaStore:
             "buckets": compact_buckets,
             "snaps": snaps,
             "pauses": pauses_out,
+            "requests": reqs_out,
             "messages": msgs_out,
             "receipts": receipts_out,
         }
@@ -652,6 +688,10 @@ class QuotaStore:
         for p in payload.get("pauses") or []:
             if isinstance(p, dict):
                 self.merge_pause_row(p)
+
+        for qr in payload.get("requests") or []:
+            if isinstance(qr, dict):
+                self.merge_quota_request_row(qr)
 
         now_ts = _now_ts()
         for m in payload.get("messages") or []:
@@ -820,6 +860,16 @@ class QuotaStore:
         else:
             rtime = ""
             rts = _now_ts() + WINDOW_SECONDS.get("weekly" if "weekly" in bucket_id else "5h", 18000)
+        base_pct = 0.0
+        base_turns = 0
+        if paused:
+            win = self.compute_window_attribution(bucket_id)
+            if win.get("available"):
+                for m in win.get("members") or []:
+                    if m["device_id"] == str(target_device_id):
+                        base_pct = float(m.get("used_pct") or 0.0)
+                        base_turns = int(m.get("turns") or 0)
+                        break
         row = {
             "target_device_id": str(target_device_id),
             "bucket_id": str(bucket_id),
@@ -830,6 +880,8 @@ class QuotaStore:
             "set_by_device": self.get_cfg("device_id"),
             "set_by_name": self.get_cfg("member_name"),
             "updated_at": _now_ts(),
+            "baseline_pct": round(base_pct, 2),
+            "baseline_turns": base_turns,
         }
         self.merge_pause_row(row)
         self.conn.commit()
@@ -843,8 +895,9 @@ class QuotaStore:
         self.conn.execute(
             """
             INSERT INTO pause_states
-            (target_device_id, bucket_id, reset_time, reset_ts, paused, reason, set_by_device, set_by_name, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            (target_device_id, bucket_id, reset_time, reset_ts, paused, reason,
+             set_by_device, set_by_name, updated_at, baseline_pct, baseline_turns)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(target_device_id, bucket_id) DO UPDATE SET
                 reset_time=excluded.reset_time,
                 reset_ts=excluded.reset_ts,
@@ -852,7 +905,9 @@ class QuotaStore:
                 reason=excluded.reason,
                 set_by_device=excluded.set_by_device,
                 set_by_name=excluded.set_by_name,
-                updated_at=excluded.updated_at
+                updated_at=excluded.updated_at,
+                baseline_pct=excluded.baseline_pct,
+                baseline_turns=excluded.baseline_turns
             WHERE excluded.updated_at >= pause_states.updated_at
             """,
             (
@@ -865,8 +920,135 @@ class QuotaStore:
                 str(row.get("set_by_device") or ""),
                 str(row.get("set_by_name") or "Partner")[:24],
                 float(row.get("updated_at") or _now_ts()),
+                float(row.get("baseline_pct") or 0.0),
+                int(row.get("baseline_turns") or 0),
             ),
         )
+
+    def create_quota_request(self, bucket_id: str, note: str = "") -> dict[str, Any]:
+        snap = self.conn.execute(
+            "SELECT reset_time, reset_ts FROM quota_snapshots WHERE bucket_id=? ORDER BY captured_at DESC LIMIT 1",
+            (bucket_id,),
+        ).fetchone()
+        rtime = str(snap["reset_time"] or "") if snap else ""
+        rts = float(snap["reset_ts"]) if (snap and snap["reset_ts"] is not None) else (_now_ts() + WINDOW_SECONDS.get("weekly" if "weekly" in bucket_id else "5h", 18000))
+        now = _now_ts()
+        row = {
+            "req_id": uuid.uuid4().hex[:12],
+            "requester_device_id": self.get_cfg("device_id"),
+            "requester_name": self.get_cfg("member_name"),
+            "bucket_id": str(bucket_id),
+            "reset_time": rtime,
+            "reset_ts": rts,
+            "note": str(note or "").strip()[:160],
+            "status": "pending",
+            "granted_extra_pct": 0.0,
+            "decided_by_device": "",
+            "decided_by_name": "",
+            "created_at": now,
+            "updated_at": now,
+        }
+        self.merge_quota_request_row(row)
+        self.conn.commit()
+        return row
+
+    def merge_quota_request_row(self, row: dict[str, Any]) -> None:
+        rid = str(row.get("req_id") or "").strip()
+        if not rid:
+            return
+        self.conn.execute(
+            """
+            INSERT INTO quota_requests
+            (req_id, requester_device_id, requester_name, bucket_id, reset_time, reset_ts,
+             note, status, granted_extra_pct, decided_by_device, decided_by_name, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(req_id) DO UPDATE SET
+                status=excluded.status,
+                granted_extra_pct=excluded.granted_extra_pct,
+                decided_by_device=excluded.decided_by_device,
+                decided_by_name=excluded.decided_by_name,
+                updated_at=excluded.updated_at
+            WHERE excluded.updated_at >= quota_requests.updated_at
+            """,
+            (
+                rid,
+                str(row.get("requester_device_id") or ""),
+                str(row.get("requester_name") or "Partner")[:24],
+                str(row.get("bucket_id") or "gemini-5h"),
+                str(row.get("reset_time") or ""),
+                float(row["reset_ts"]) if row.get("reset_ts") is not None else None,
+                str(row.get("note") or "")[:160],
+                str(row.get("status") or "pending")[:20],
+                float(row.get("granted_extra_pct") or 0.0),
+                str(row.get("decided_by_device") or ""),
+                str(row.get("decided_by_name") or "")[:24],
+                float(row.get("created_at") or _now_ts()),
+                float(row.get("updated_at") or _now_ts()),
+            ),
+        )
+
+    def decide_quota_request(self, req_id: str, decision: str) -> dict[str, Any]:
+        row = self.conn.execute("SELECT * FROM quota_requests WHERE req_id=?", (str(req_id),)).fetchone()
+        if not row:
+            raise ValueError("Quota request not found.")
+        dec = str(decision or "").strip().lower()
+        if dec not in ("approved_15", "approved_reset", "denied"):
+            raise ValueError("Invalid decision.")
+        extra = 15.0 if dec == "approved_15" else (100.0 if dec == "approved_reset" else 0.0)
+        now = _now_ts()
+        updated = dict(row)
+        updated["status"] = dec
+        updated["granted_extra_pct"] = extra
+        updated["decided_by_device"] = self.get_cfg("device_id")
+        updated["decided_by_name"] = self.get_cfg("member_name")
+        updated["updated_at"] = max(now, float(row["updated_at"]) + 0.01)
+        self.merge_quota_request_row(updated)
+        if dec in ("approved_15", "approved_reset"):
+            reason = "Approved +15% extra quota" if dec == "approved_15" else "Approved until quota reset"
+            self.set_pause_state(updated["requester_device_id"], updated["bucket_id"], False, reason)
+        self.conn.commit()
+        return updated
+
+    def get_granted_extra_pct(self, device_id: str, bucket_id: str, reset_time: str) -> float:
+        row = self.conn.execute(
+            """
+            SELECT SUM(granted_extra_pct) AS s
+            FROM quota_requests
+            WHERE requester_device_id=? AND bucket_id=? AND reset_time=?
+              AND status IN ('approved_15', 'approved_reset')
+            """,
+            (str(device_id), str(bucket_id), str(reset_time or "")),
+        ).fetchone()
+        return float(row["s"] or 0.0) if row else 0.0
+
+    def get_active_quota_requests(self) -> list[dict[str, Any]]:
+        now = _now_ts()
+        local_dev = self.get_cfg("device_id")
+        latest_resets = {}
+        for bid in ("gemini-5h", "gemini-weekly", "3p-5h", "3p-weekly"):
+            sr = self.conn.execute(
+                "SELECT reset_time FROM quota_snapshots WHERE bucket_id=? ORDER BY captured_at DESC LIMIT 1",
+                (bid,),
+            ).fetchone()
+            if sr and sr["reset_time"]:
+                latest_resets[bid] = str(sr["reset_time"])
+        rows = self.conn.execute(
+            "SELECT * FROM quota_requests WHERE created_at >= ? ORDER BY updated_at DESC LIMIT 12",
+            (now - 86400.0,),
+        ).fetchall()
+        out = []
+        for r in rows:
+            rts = r["reset_ts"]
+            if rts is not None and now >= float(rts):
+                continue
+            rtime = str(r["reset_time"] or "")
+            lat_rt = latest_resets.get(r["bucket_id"], "")
+            if rtime and lat_rt and lat_rt != rtime:
+                continue
+            d = dict(r)
+            d["is_local_requester"] = (d["requester_device_id"] == local_dev)
+            out.append(d)
+        return out
 
     def get_active_pauses(self) -> list[dict[str, Any]]:
         now = _now_ts()
@@ -1873,6 +2055,7 @@ class QuotaStore:
             "sync_status": sync_status,
             "agy_status": agy_status,
             "active_pauses": self.get_active_pauses(),
+            "quota_requests": self.get_active_quota_requests(),
             "alerts": self.get_recent_alerts(10),
             "partner_messages": self.get_recent_partner_messages(12),
             "diagnostics": self.get_burn_diagnostics(24),

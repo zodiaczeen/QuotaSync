@@ -827,5 +827,130 @@ class TestV141CurrentChatAndMessaging(unittest.TestCase):
         self.assertIn("Current Chat", html)
 
 
+class TestV15ApprovalGateAndEscalation(unittest.TestCase):
+    def test_request_approve_15_unpauses_and_raises_threshold(self) -> None:
+        room = generate_room_code()
+        with tempfile.TemporaryDirectory() as td:
+            u1 = QuotaStore(Path(td) / "u1.db")
+            u2 = QuotaStore(Path(td) / "u2.db")
+            u1.update_settings({"member_name": "Sakshi", "room_code": room})
+            u2.update_settings({"member_name": "Ayush", "room_code": room, "alert_threshold_pct": 50, "auto_pause_on_limit": True})
+
+            now = time.time()
+            rtime = "2026-12-27T12:00:00Z"
+            u1.record_local_turns([{
+                "conv_id": "s1", "step_index": 1, "ts": now - 60, "group": "gemini",
+                "model": "gemini-4-neon-high", "tier": "Gemini Neon",
+                "input_tokens": 5000, "cache_tokens": 0, "output_tokens": 1000, "weighted_cost": 5000.0,
+            }])
+            u2.merge_remote_payload(u1.build_sync_payload())
+            u2.record_quota_snapshot(now, {"gemini-5h": {"group": "gemini", "window": "5h", "remaining_fraction": 0.45, "reset_time": rtime, "reset_ts": now + 14400}}, "u2")
+
+            # U2 evaluates -> auto-pauses U1 at 55% (>50%)
+            eng2 = SyncEngine(u2)
+            with mock.patch("server.send_windows_toast"), mock.patch("server.bring_quotasync_to_front"):
+                eng2._evaluate_alerts_and_pauses()
+            self.assertEqual(len(u2.get_active_pauses()), 1)
+
+            # Sync pause to U1 -> U1 sees lock + sends extra quota request
+            u1.merge_remote_payload(u2.build_sync_payload())
+            self.assertEqual(len(u1.get_active_pauses()), 1)
+            self.assertTrue(u1.get_active_pauses()[0]["is_local_target"])
+            req = u1.create_quota_request("gemini-5h", "Finishing bug fix, need +15%")
+
+            # Sync request to U2 -> U2 gets Windows toast & approves +15%
+            u2.merge_remote_payload(u1.build_sync_payload())
+            u2_toasts: list[tuple[str, str]] = []
+            with mock.patch("server.send_windows_toast", side_effect=lambda t, b: u2_toasts.append((t, b))), mock.patch("server.bring_quotasync_to_front"):
+                eng2._evaluate_alerts_and_pauses()
+            self.assertTrue(any("Requests Extra Quota" in t for t, _ in u2_toasts))
+
+            u2.decide_quota_request(req["req_id"], "approved_15")
+            self.assertEqual(u2.get_active_pauses(), [])
+            self.assertAlmostEqual(u2.get_granted_extra_pct(u1.get_cfg("device_id"), "gemini-5h", rtime), 15.0, places=1)
+
+            # Re-evaluating at 55% MUST NOT re-pause U1 because effective threshold is now 65%!
+            with mock.patch("server.send_windows_toast"), mock.patch("server.bring_quotasync_to_front"):
+                eng2._evaluate_alerts_and_pauses()
+            self.assertEqual(u2.get_active_pauses(), [])
+
+            # Sync approval back to U1 -> U1 is unpaused & gets approval toast
+            u1.merge_remote_payload(u2.build_sync_payload())
+            self.assertEqual(u1.get_active_pauses(), [])
+            eng1 = SyncEngine(u1)
+            u1_toasts: list[tuple[str, str]] = []
+            with mock.patch("server.send_windows_toast", side_effect=lambda t, b: u1_toasts.append((t, b))), mock.patch("server.bring_quotasync_to_front"):
+                eng1._evaluate_alerts_and_pauses()
+            self.assertTrue(any("Allowed +15%" in t for t, _ in u1_toasts))
+
+            u1.close()
+            u2.close()
+
+    def test_paused_activity_escalation_and_deny(self) -> None:
+        room = generate_room_code()
+        with tempfile.TemporaryDirectory() as td:
+            u1 = QuotaStore(Path(td) / "u1.db")
+            u2 = QuotaStore(Path(td) / "u2.db")
+            u1.update_settings({"member_name": "Sakshi", "room_code": room})
+            u2.update_settings({"member_name": "Ayush", "room_code": room})
+
+            now = time.time()
+            rtime = "2026-12-27T12:00:00Z"
+            u1.record_local_turns([{
+                "conv_id": "s2", "step_index": 1, "ts": now - 120, "group": "gemini",
+                "model": "gemini-4-neon-high", "tier": "Gemini Neon",
+                "input_tokens": 5000, "cache_tokens": 0, "output_tokens": 1000, "weighted_cost": 5000.0,
+            }])
+            u2.merge_remote_payload(u1.build_sync_payload())
+            u2.record_quota_snapshot(now - 60, {"gemini-5h": {"group": "gemini", "window": "5h", "remaining_fraction": 0.45, "reset_time": rtime, "reset_ts": now + 14400}}, "u2")
+            u2.set_pause_state(u1.get_cfg("device_id"), "gemini-5h", True, "50% reached")
+
+            # Sync pause to U1, U1 requests extra, U2 denies -> U1 stays paused
+            u1.merge_remote_payload(u2.build_sync_payload())
+            req = u1.create_quota_request("gemini-5h", "Please?")
+            u2.merge_remote_payload(u1.build_sync_payload())
+            u2.decide_quota_request(req["req_id"], "denied")
+            u1.merge_remote_payload(u2.build_sync_payload())
+            self.assertEqual(len(u1.get_active_pauses()), 1)
+
+            # U1 keeps sending turns while paused!
+            u1.record_local_turns([
+                {"conv_id": "s2", "step_index": 2, "ts": now - 10, "group": "gemini", "model": "gemini-4-neon-high", "tier": "Gemini Neon", "input_tokens": 5000, "cache_tokens": 0, "output_tokens": 1000, "weighted_cost": 5000.0},
+                {"conv_id": "s2", "step_index": 3, "ts": now - 5, "group": "gemini", "model": "gemini-4-neon-high", "tier": "Gemini Neon", "input_tokens": 5000, "cache_tokens": 0, "output_tokens": 1000, "weighted_cost": 5000.0},
+            ])
+            u1.record_quota_snapshot(now, {"gemini-5h": {"group": "gemini", "window": "5h", "remaining_fraction": 0.40, "reset_time": rtime, "reset_ts": now + 14400}}, "u1")
+
+            eng1 = SyncEngine(u1)
+            toasts1: list[tuple[str, str]] = []
+            focused: list[bool] = []
+            with (
+                mock.patch("server.send_windows_toast", side_effect=lambda t, b: toasts1.append((t, b))),
+                mock.patch("server.bring_quotasync_to_front", side_effect=lambda: focused.append(True)),
+            ):
+                eng1._evaluate_alerts_and_pauses()
+            self.assertTrue(any("Activity Detected While Paused" in t for t, _ in toasts1))
+            self.assertTrue(len(focused) >= 1)
+
+            # Sync to U2 -> U2 also gets the paused-activity escalation toast!
+            u2.merge_remote_payload(u1.build_sync_payload())
+            eng2 = SyncEngine(u2)
+            toasts2: list[tuple[str, str]] = []
+            with mock.patch("server.send_windows_toast", side_effect=lambda t, b: toasts2.append((t, b))), mock.patch("server.bring_quotasync_to_front"):
+                eng2._evaluate_alerts_and_pauses()
+            self.assertTrue(any("Activity Detected While Paused" in t for t, _ in toasts2))
+
+            u1.close()
+            u2.close()
+
+    def test_ui_contains_v15_lock_overlay_and_approval_controls(self) -> None:
+        html = (Path(__file__).resolve().parent / "ui" / "index.html").read_text(encoding="utf-8")
+        self.assertIn('id="pause-lock-overlay"', html)
+        self.assertIn('id="request-banner"', html)
+        self.assertIn('id="btn-request-extra"', html)
+        self.assertIn("Allow +15%", html)
+        self.assertIn("Allow Until Reset", html)
+        self.assertIn("Keep Paused", html)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -70,3 +70,38 @@ try {{
         return True
     except Exception:
         return False
+
+
+def bring_quotasync_to_front() -> bool:
+    """Best-effort restore & focus the QuotaSync desktop window on Windows."""
+    if os.environ.get("QUOTASYNC_NO_TOAST") == "1" or os.name != "nt":
+        return False
+    ps_script = r"""
+$ErrorActionPreference = 'SilentlyContinue'
+Add-Type @"
+using System;
+using System.Runtime.InteropServices;
+public class QSWin {
+  [DllImport("user32.dll")] public static extern bool ShowWindowAsync(IntPtr hWnd, int nCmdShow);
+  [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
+}
+"@
+$procs = Get-Process | Where-Object { $_.MainWindowHandle -ne 0 -and $_.MainWindowTitle -like '*QuotaSync*' }
+foreach ($p in $procs) {
+  [QSWin]::ShowWindowAsync($p.MainWindowHandle, 9) | Out-Null
+  [QSWin]::SetForegroundWindow($p.MainWindowHandle) | Out-Null
+}
+"""
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    encoded_cmd = base64.b64encode(ps_script.encode("utf-16le")).decode("ascii")
+    try:
+        subprocess.Popen(
+            ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-EncodedCommand", encoded_cmd],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            creationflags=flags,
+            close_fds=True,
+        )
+        return True
+    except Exception:
+        return False
