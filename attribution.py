@@ -184,6 +184,7 @@ class QuotaStore:
         )
         for alter_sql in (
             "ALTER TABLE devices ADD COLUMN notif_status TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE devices ADD COLUMN ignoring_local INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE pause_states ADD COLUMN baseline_pct REAL NOT NULL DEFAULT 0.0",
             "ALTER TABLE pause_states ADD COLUMN baseline_turns INTEGER NOT NULL DEFAULT 0",
         ):
@@ -214,6 +215,8 @@ class QuotaStore:
             self.set_cfg("alert_enabled", "1")
         if self.get_cfg("auto_pause_on_limit") == "":
             self.set_cfg("auto_pause_on_limit", "0")
+        if self.get_cfg("ignore_local_usage") == "":
+            self.set_cfg("ignore_local_usage", "0")
         self.upsert_device(
             self.get_cfg("device_id"),
             self.get_cfg("member_name"),
@@ -245,6 +248,7 @@ class QuotaStore:
             "alert_threshold_pct": int(float(self.get_cfg("alert_threshold_pct", "50") or 50)),
             "alert_enabled": self.get_cfg("alert_enabled", "1") == "1",
             "auto_pause_on_limit": self.get_cfg("auto_pause_on_limit", "0") == "1",
+            "ignore_local_usage": self.get_cfg("ignore_local_usage", "0") == "1",
             "notif_status": self.get_cfg("notif_status", ""),
         }
 
@@ -274,6 +278,8 @@ class QuotaStore:
             self.set_cfg("alert_enabled", "1" if bool(data["alert_enabled"]) else "0")
         if "auto_pause_on_limit" in data:
             self.set_cfg("auto_pause_on_limit", "1" if bool(data["auto_pause_on_limit"]) else "0")
+        if "ignore_local_usage" in data:
+            self.set_cfg("ignore_local_usage", "1" if bool(data["ignore_local_usage"]) else "0")
         if "notif_status" in data:
             ns = str(data["notif_status"] or "").strip().lower()[:16]
             if ns in ("", "granted", "denied", "dismissed", "pending"):
@@ -285,6 +291,7 @@ class QuotaStore:
             is_local=True,
             last_seen=_now_ts(),
             notif_status=self.get_cfg("notif_status", ""),
+            ignoring_local=(self.get_cfg("ignore_local_usage", "0") == "1"),
         )
         return self.get_settings()
 
@@ -297,28 +304,31 @@ class QuotaStore:
         last_seen: float | None = None,
         last_active: float | None = None,
         notif_status: str | None = None,
+        ignoring_local: bool | None = None,
     ) -> None:
         now = last_seen if last_seen is not None else _now_ts()
         prev = self.conn.execute(
-            "SELECT is_local, last_active, notif_status FROM devices WHERE device_id=?",
+            "SELECT is_local, last_active, notif_status, ignoring_local FROM devices WHERE device_id=?",
             (device_id,),
         ).fetchone()
         loc_val = 1 if (is_local or (prev and prev["is_local"])) else 0
         act_val = max(float(prev["last_active"]) if prev else 0.0, float(last_active or 0.0))
         ns_val = str(notif_status) if notif_status is not None else (str(prev["notif_status"]) if prev else "")
+        ign_val = (1 if ignoring_local else 0) if ignoring_local is not None else (int(prev["ignoring_local"]) if prev else 0)
         self.conn.execute(
             """
-            INSERT INTO devices(device_id, name, color, is_local, last_seen, last_active, notif_status)
-            VALUES(?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO devices(device_id, name, color, is_local, last_seen, last_active, notif_status, ignoring_local)
+            VALUES(?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(device_id) DO UPDATE SET
                 name=excluded.name,
                 color=excluded.color,
                 is_local=MAX(devices.is_local, excluded.is_local),
                 last_seen=MAX(devices.last_seen, excluded.last_seen),
                 last_active=MAX(devices.last_active, excluded.last_active),
-                notif_status=CASE WHEN excluded.notif_status != '' THEN excluded.notif_status ELSE devices.notif_status END
+                notif_status=CASE WHEN excluded.notif_status != '' THEN excluded.notif_status ELSE devices.notif_status END,
+                ignoring_local=excluded.ignoring_local
             """,
-            (device_id, name[:24], color[:12], loc_val, now, act_val, ns_val[:16]),
+            (device_id, name[:24], color[:12], loc_val, now, act_val, ns_val[:16], ign_val),
         )
         self.conn.commit()
 
@@ -598,6 +608,7 @@ class QuotaStore:
             "name": dev["name"] if dev else self.get_cfg("member_name"),
             "color": dev["color"] if dev else self.get_cfg("member_color"),
             "notif_status": self.get_cfg("notif_status", ""),
+            "ignoring_local": self.get_cfg("ignore_local_usage", "0") == "1",
             "sent_at": round(_now_ts(), 1),
             "last_active": round(float(dev["last_active"]) if dev else 0.0, 1),
             "buckets": compact_buckets,
@@ -646,6 +657,7 @@ class QuotaStore:
             last_seen=float(payload.get("sent_at") or _now_ts()),
             last_active=float(payload.get("last_active") or 0.0),
             notif_status=str(payload.get("notif_status") or "") if "notif_status" in payload else None,
+            ignoring_local=bool(payload.get("ignoring_local")) if "ignoring_local" in payload else None,
         )
 
         for row in payload.get("buckets") or []:
@@ -1339,6 +1351,7 @@ class QuotaStore:
                 "name": dev["name"],
                 "color": dev["color"],
                 "is_local": bool(dev["is_local"]),
+                "ignoring_local": bool(dev.get("ignoring_local")),
                 "last_seen": dev["last_seen"],
                 "last_active": dev["last_active"],
                 "used_pct": used_p,

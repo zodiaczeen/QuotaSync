@@ -15,6 +15,7 @@ from urllib.parse import parse_qs, urlparse
 
 from attribution import QuotaStore
 from collector import (
+    advance_transcript_offsets,
     backfill_conv_stats,
     discover_brain_dirs,
     fetch_agy_quota,
@@ -262,10 +263,18 @@ class SyncEngine:
                     self.sync_status["last_error"] = str(exc)[:200]
             self.stop_event.wait(2.0)
 
-    def _scan_transcripts(self) -> int:
+    def _scan_transcripts(self, brain_dir: Path | None = None) -> int:
         with self.lock:
             offsets = self.store.load_file_offsets()
-        new_turns, conv_deltas, updated_offsets = scan_local_transcripts_with_diagnostics(offsets)
+            ignore_local = self.store.get_cfg("ignore_local_usage", "0") == "1"
+        if ignore_local:
+            # Advance file offsets to EOF without recording Account B turns
+            updated_offsets = advance_transcript_offsets(offsets, brain_dir=brain_dir)
+            with self.lock:
+                self.store.save_file_offsets(updated_offsets)
+                self._last_scan = time.time()
+            return 0
+        new_turns, conv_deltas, updated_offsets = scan_local_transcripts_with_diagnostics(offsets, brain_dir=brain_dir)
         with self.lock:
             self.store.save_file_offsets(updated_offsets)
             inserted = self.store.record_local_turns(new_turns)
@@ -278,11 +287,20 @@ class SyncEngine:
         return inserted
 
     def _poll_agy(self) -> bool:
-        custom_path = self.store.get_cfg("agy_path", "")
+        with self.lock:
+            ignore_local = self.store.get_cfg("ignore_local_usage", "0") == "1"
+            custom_path = self.store.get_cfg("agy_path", "")
+        if ignore_local:
+            now = time.time()
+            with self.lock:
+                self._last_agy = now
+                self.agy_status["paused_other_account"] = True
+            return False
         res = fetch_agy_quota(custom_path)
         now = time.time()
         with self.lock:
             self._last_agy = now
+            self.agy_status["paused_other_account"] = False
             self.agy_status["last_check"] = now
             self.agy_status["agy_path"] = res.get("agy_path") or find_agy_binary(custom_path) or ""
             if res.get("ok"):
@@ -648,11 +666,17 @@ def make_server(engine: SyncEngine, port: int = 0, on_shutdown=None) -> Threadin
                     body = self._read_json()
                     with engine.lock:
                         prev_room = engine.store.get_cfg("room_code")
+                        prev_ignore = engine.store.get_cfg("ignore_local_usage", "0") == "1"
                         engine.store.update_settings(body)
                         new_room = engine.store.get_cfg("room_code")
+                        new_ignore = engine.store.get_cfg("ignore_local_usage", "0") == "1"
                         if new_room != prev_room:
                             engine._seen_relay_ids.clear()
                             engine._last_full_push = 0.0
+                        if prev_ignore and not new_ignore:
+                            # Skip any trailing turns written on Account B right before switching back
+                            offs = engine.store.load_file_offsets()
+                            engine.store.save_file_offsets(advance_transcript_offsets(offs))
                         engine._dirty_push = True
                     if "auto_update" in body:
                         if bool(body["auto_update"]):

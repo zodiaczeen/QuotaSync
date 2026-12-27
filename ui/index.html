@@ -270,12 +270,14 @@
 
     <div class="top-actions">
       <span class="pill" id="sync-pill"><span class="dot" id="sync-dot"></span><span id="sync-text">Starting...</span></span>
+      <button type="button" class="btn btn-ghost" id="btn-other-account" title="Turn ON when signed into another Google account so local turns & agy checks are ignored">Other Account: OFF</button>
       <span class="pill room-chip" id="copy-room-chip" title="Click to copy Room Code">—</span>
       <button type="button" class="btn" id="btn-sync-now">Sync Now</button>
     </div>
   </header>
 
   <div id="update-banner" class="banner ok" hidden></div>
+  <div id="other-account-banner" class="banner" hidden></div>
   <div id="request-banner" class="banner" style="background:rgba(168,130,255,0.14);border-color:rgba(168,130,255,0.48);color:#ebdfff" hidden></div>
   <div id="notif-perm-banner" class="banner" style="background:rgba(56,232,255,0.09);border-color:rgba(56,232,255,0.35);color:#d7f6ff" hidden></div>
   <div id="pause-banner" class="banner" style="background:rgba(255,107,107,0.14);border-color:rgba(255,107,107,0.45);color:#ffd4d4" hidden></div>
@@ -452,6 +454,10 @@
           <input type="checkbox" id="chk-auto-pause" style="accent-color:#ff6b6b;width:15px;height:15px">
           <span>Auto-pause partner until quota reset when they exceed limit</span>
         </label>
+        <label class="inline" style="margin-bottom:12px;cursor:pointer;font-size:12.5px;color:#ffdfb3">
+          <input type="checkbox" id="chk-ignore-local" style="accent-color:#ffaa42;width:15px;height:15px">
+          <span>Using Another Account (ignore local turns &amp; skip agy checks)</span>
+        </label>
         <div class="inline" style="margin-top:8px">
           <button type="button" class="btn" id="btn-save-settings">Save &amp; Sync</button>
           <button type="button" class="btn btn-ghost" id="btn-new-room">Generate New Code</button>
@@ -515,6 +521,7 @@
       </div>
       <button type="button" class="btn" id="btn-request-extra" style="width:100%;padding:10px 14px;font-size:13.5px">Request Extra Quota</button>
     </div>
+    <button type="button" class="btn btn-ghost" id="btn-lock-other-account" style="width:100%;margin-top:8px;font-size:12px;border-color:rgba(255,170,66,0.4);color:#ffdfb3">Switched to Another Account (Ignore Local Usage)</button>
     <div id="lock-pending-box" class="diag-warn" style="text-align:left;margin-top:8px" hidden></div>
     <div id="lock-denied-box" class="diag-warn crit" style="text-align:left;margin-top:8px" hidden></div>
   </div>
@@ -650,6 +657,7 @@ function renderMembers() {
     const models = (m.top_models || []).map(t => `<span class="tag">${esc(t)}</span>`).join("");
     const pauseRec = activePauses.find(p => p.target_device_id === m.device_id && p.bucket_id === ACTIVE_WIN);
     const pauseBadge = pauseRec ? `<span class="m-badge" style="background:rgba(255,107,107,0.22);color:#ffb3b3;border:1px solid rgba(255,107,107,0.45)">PAUSED</span>` : "";
+    const otherAccBadge = m.ignoring_local ? `<span class="m-badge" style="background:rgba(255,170,66,0.18);color:#ffdfb3;border:1px solid rgba(255,170,66,0.45)">Other Account</span>` : "";
     const pauseBtn = !m.is_local
       ? `<div class="inline" style="margin-top:10px;justify-content:flex-end"><button type="button" class="btn ${pauseRec ? "" : "btn-ghost"}" style="padding:5px 10px;font-size:11.5px;${pauseRec ? "border-color:rgba(61,232,143,0.45);background:rgba(61,232,143,0.16)" : "border-color:rgba(255,107,107,0.4);color:#ffd0d0"}" data-pause-dev="${esc(m.device_id)}" data-pause-state="${pauseRec ? "0" : "1"}">${pauseRec ? "Resume Access" : "Pause Until Reset"}</button></div>`
       : "";
@@ -661,6 +669,7 @@ function renderMembers() {
             <span class="leg-dot" style="background:${esc(col)};box-shadow:0 0 8px ${esc(col)}"></span>
             ${esc(m.name)}
             ${m.is_local ? `<span class="m-badge">This PC</span>` : `<span class="m-badge">Partner</span>`}
+            ${otherAccBadge}
             ${pauseBadge}
           </div>
           <span class="card-sub">${m.last_active ? "Active " + fmtAgo(m.last_active) : "No turns yet"}</span>
@@ -832,6 +841,7 @@ function renderSettingsOnce(s) {
   }
   if ($("#chk-alert-enabled")) $("#chk-alert-enabled").checked = s.alert_enabled !== false;
   if ($("#chk-auto-pause")) $("#chk-auto-pause").checked = Boolean(s.auto_pause_on_limit);
+  if ($("#chk-ignore-local")) $("#chk-ignore-local").checked = Boolean(s.ignore_local_usage);
   document.querySelectorAll("#color-swatches .swatch").forEach(btn => {
     btn.classList.toggle("active", btn.dataset.color === SELECTED_COLOR);
   });
@@ -848,10 +858,11 @@ function renderPauseAndAlerts(st) {
     pBanner.hidden = true;
   }
 
-  // Full-screen Fair-Share Lock Overlay (User 1 waiting for User 2 approval)
+  // Full-screen Fair-Share Lock Overlay (User 1 waiting for User 2 approval; hidden if user switched to another account)
   const overlay = $("#pause-lock-overlay");
+  const ignoringLocal = Boolean(st?.settings?.ignore_local_usage);
   if (overlay) {
-    if (myPause) {
+    if (myPause && !ignoringLocal) {
       overlay.hidden = false;
       overlay.dataset.bucketId = myPause.bucket_id;
       const wlabel = winNames[myPause.bucket_id] || myPause.bucket_id;
@@ -987,6 +998,7 @@ function renderAll(st) {
   const devs = st.devices || [];
 
   renderUpdateBanner();
+  renderOtherAccountBanner(st);
   renderNotifPermissionBanner(st);
   renderPauseAndAlerts(st);
 
@@ -1019,11 +1031,13 @@ function renderAll(st) {
   renderHistory();
   renderSettingsOnce(st.settings || {});
 
-  $("#agy-box").innerHTML = agy.ok
-    ? `<span style="color:#3de88f;font-weight:700">Connected</span> &middot; <code>${esc(agy.agy_path)}</code><br>Last quota read: ${fmtAgo(agy.last_check)}`
-    : (!agy.last_check && agy.agy_path
-      ? `<span style="color:#38e8ff;font-weight:700">Connecting to agy CLI...</span> &middot; <code>${esc(agy.agy_path)}</code><br>Reading live 5-hour &amp; weekly limits...`
-      : `<span style="color:#ffaa42;font-weight:700">Not connected</span> &middot; ${esc(agy.error || "agy CLI not found")}<br>If your partner's PC doesn't have <code>agy</code>, she still sees live quota synced from your PC!`);
+  $("#agy-box").innerHTML = agy.paused_other_account
+    ? `<span style="color:#ffaa42;font-weight:700">Paused (Other Account Mode)</span><br>Skipping local <code>agy usage</code> checks so another account's quota doesn't mix into the shared pool.`
+    : (agy.ok
+      ? `<span style="color:#3de88f;font-weight:700">Connected</span> &middot; <code>${esc(agy.agy_path)}</code><br>Last quota read: ${fmtAgo(agy.last_check)}`
+      : (!agy.last_check && agy.agy_path
+        ? `<span style="color:#38e8ff;font-weight:700">Connecting to agy CLI...</span> &middot; <code>${esc(agy.agy_path)}</code><br>Reading live 5-hour &amp; weekly limits...`
+        : `<span style="color:#ffaa42;font-weight:700">Not connected</span> &middot; ${esc(agy.error || "agy CLI not found")}<br>If your partner's PC doesn't have <code>agy</code>, she still sees live quota synced from your PC!`));
   $("#install-msg").textContent = sync.install_msg || "";
   $("#btn-install-agy").disabled = Boolean(sync.installing_agy);
 
@@ -1110,6 +1124,39 @@ async function requestWindowsNotifPermission() {
     try { Notification.requestPermission().catch(() => {}); } catch {}
   }
   toast("Windows Notifications enabled! Check the desktop test popup.");
+}
+
+async function setIgnoreLocalUsage(on) {
+  const r = await fetch("/api/settings", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ ignore_local_usage: Boolean(on) }),
+  });
+  if (r.ok) {
+    renderAll(await r.json());
+    toast(on ? "Other Account Mode ON — local usage ignored" : "Back on Shared Account — tracking resumed");
+  }
+}
+
+function renderOtherAccountBanner(st) {
+  const on = Boolean(st?.settings?.ignore_local_usage);
+  const topBtn = $("#btn-other-account");
+  if (topBtn) {
+    topBtn.textContent = on ? "Other Account: ON" : "Other Account: OFF";
+    topBtn.style.borderColor = on ? "rgba(255,170,66,0.65)" : "";
+    topBtn.style.background = on ? "rgba(255,170,66,0.2)" : "";
+    topBtn.style.color = on ? "#ffe2b8" : "";
+  }
+  const b = $("#other-account-banner");
+  if (!b) return;
+  if (on) {
+    b.hidden = false;
+    b.innerHTML = `<span><strong>Using Another Account (Local Usage Ignored)</strong> &mdash; Local Antigravity turns &amp; <code>agy</code> checks are skipped so they won't mix into the shared pool.</span><button type="button" class="btn" id="btn-back-shared">Back to Shared Account</button>`;
+    const backBtn = b.querySelector("#btn-back-shared");
+    if (backBtn) backBtn.addEventListener("click", () => setIgnoreLocalUsage(false));
+  } else {
+    b.hidden = true;
+  }
 }
 
 function renderNotifPermissionBanner(st) {
@@ -1613,6 +1660,13 @@ $("#chk-auto-pause").addEventListener("change", async e => {
     toast(e.target.checked ? "Auto-pause enabled" : "Auto-pause disabled");
   }
 });
+
+$("#chk-ignore-local").addEventListener("change", e => setIgnoreLocalUsage(Boolean(e.target.checked)));
+$("#btn-other-account").addEventListener("click", () => {
+  const cur = Boolean(STATE?.settings?.ignore_local_usage);
+  setIgnoreLocalUsage(!cur);
+});
+$("#btn-lock-other-account").addEventListener("click", () => setIgnoreLocalUsage(true));
 
 $("#btn-test-toast").addEventListener("click", async () => {
   const r = await fetch("/api/alerts/test", { method: "POST" });

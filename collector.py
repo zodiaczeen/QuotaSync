@@ -330,6 +330,32 @@ def backfill_conv_stats(brain_dir: Path | None = None) -> dict[str, dict[str, An
     return conv_deltas
 
 
+def advance_transcript_offsets(
+    file_offsets: dict[str, tuple[int, float]],
+    brain_dir: Path | None = None,
+) -> dict[str, tuple[int, float]]:
+    """Advance file_offsets to current EOF for all transcripts WITHOUT recording turns.
+
+    Used while 'Using Another Account (Ignore Local Usage)' mode is active so turns made
+    on a separate Google account are permanently skipped and never retroactively imported.
+    """
+    roots = discover_brain_dirs(brain_dir)
+    updated = dict(file_offsets)
+    for _, root in roots:
+        for conv_dir in root.iterdir():
+            if not conv_dir.is_dir():
+                continue
+            tf = conv_dir / ".system_generated" / "logs" / "transcript.jsonl"
+            if not tf.is_file():
+                continue
+            try:
+                st = tf.stat()
+            except OSError:
+                continue
+            updated[str(tf)] = (st.st_size, st.st_mtime)
+    return updated
+
+
 def read_local_conversation_titles(db_path: Path | None = None) -> dict[str, dict[str, Any]]:
     """Read ONLY conversation_id, title, last_modified_time, and not_fully_idle strictly read-only.
 

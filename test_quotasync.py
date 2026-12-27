@@ -952,5 +952,70 @@ class TestV15ApprovalGateAndEscalation(unittest.TestCase):
         self.assertIn("Keep Paused", html)
 
 
+class TestV151OtherAccountMode(unittest.TestCase):
+    def test_ignore_local_usage_skips_turns_and_agy_and_never_backfills(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            brain = Path(td) / "brain"
+            log_dir = brain / "conv-other-acc" / ".system_generated" / "logs"
+            log_dir.mkdir(parents=True)
+            tf = log_dir / "transcript.jsonl"
+            line1 = json.dumps({
+                "step_index": 1, "source": "MODEL", "created_at": "2026-12-27T01:00:00Z",
+                "model": "gemini-4-neon-high", "input_tokens": 2000, "cache_read_tokens": 5000, "output_tokens": 300,
+            })
+            tf.write_text(line1 + "\n", encoding="utf-8")
+
+            store = QuotaStore(Path(td) / "oa.db")
+            store.update_settings({"ignore_local_usage": True})
+            engine = SyncEngine(store)
+
+            # While ignore_local_usage=True: _scan_transcripts skips Account B turn & advances offset, _poll_agy skips fetch_agy_quota
+            with mock.patch("server.fetch_agy_quota") as m_agy:
+                inserted = engine._scan_transcripts(brain_dir=brain)
+                polled = engine._poll_agy()
+            self.assertEqual(inserted, 0)
+            self.assertFalse(polled)
+            m_agy.assert_not_called()
+            self.assertTrue(engine.agy_status.get("paused_other_account"))
+            self.assertEqual(store.conn.execute("SELECT COUNT(*) c FROM local_turns").fetchone()["c"], 0)
+
+            # Switch back to Shared Account A -> append a new Account A turn (step 2)
+            store.update_settings({"ignore_local_usage": False})
+            line2 = json.dumps({
+                "step_index": 2, "source": "MODEL", "created_at": "2026-12-27T01:05:00Z",
+                "model": "gemini-4-neon-medium", "input_tokens": 1500, "cache_read_tokens": 0, "output_tokens": 200,
+            })
+            with tf.open("a", encoding="utf-8") as fh:
+                fh.write(line2 + "\n")
+
+            inserted2 = engine._scan_transcripts(brain_dir=brain)
+            rows = store.conn.execute("SELECT step_index, model FROM local_turns").fetchall()
+            store.close()
+            self.assertEqual(inserted2, 1)
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0]["step_index"], 2)
+            self.assertEqual(rows[0]["model"], "gemini-4-neon-medium")
+
+    def test_ignoring_local_syncs_and_ui_controls(self) -> None:
+        room = generate_room_code()
+        with tempfile.TemporaryDirectory() as td:
+            me = QuotaStore(Path(td) / "me.db")
+            gf = QuotaStore(Path(td) / "gf.db")
+            me.update_settings({"member_name": "Ayush", "room_code": room, "ignore_local_usage": True})
+            gf.update_settings({"member_name": "Sakshi", "room_code": room})
+
+            gf.merge_remote_payload(me.build_sync_payload())
+            ayush_dev = next(d for d in gf.dashboard_state({}, {})["devices"] if not d["is_local"])
+            self.assertTrue(bool(ayush_dev["ignoring_local"]))
+            me.close()
+            gf.close()
+
+        html = (Path(__file__).resolve().parent / "ui" / "index.html").read_text(encoding="utf-8")
+        self.assertIn('id="btn-other-account"', html)
+        self.assertIn('id="other-account-banner"', html)
+        self.assertIn('id="chk-ignore-local"', html)
+        self.assertIn('id="btn-lock-other-account"', html)
+
+
 if __name__ == "__main__":
     unittest.main()
