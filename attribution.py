@@ -1423,9 +1423,9 @@ class QuotaStore:
             share_pct = round((wc / tot_wc) * 100.0, 1) if tot_wc > 0 else 0.0
 
             flags: list[str] = []
-            if peak_ctx >= 250_000:
+            if peak_ctx >= 500_000:
                 flags.append("critical_ctx")
-            elif peak_ctx >= 150_000:
+            elif peak_ctx >= 350_000 or (peak_ctx >= 250_000 and cache_hit_pct < 60.0 and total_turns >= 5):
                 flags.append("high_ctx")
             if turns_10m >= 40 or (turn_ratio is not None and turn_ratio >= 25.0 and total_turns >= 25):
                 flags.append("tool_loop")
@@ -1467,6 +1467,7 @@ class QuotaStore:
         self,
         now: float,
         titles: dict[str, dict[str, Any]],
+        burn_rates: dict[str, Any] | None = None,
     ) -> dict[str, Any] | None:
         recent_rows = self.conn.execute(
             "SELECT conv_id, MAX(ts) AS last_ts FROM local_turns GROUP BY conv_id ORDER BY last_ts DESC LIMIT 20"
@@ -1508,15 +1509,17 @@ class QuotaStore:
         peak_ctx = int(row["peak_ctx"] or 0)
         in_tok = int(row["in_tok"] or 0)
         ca_tok = int(row["ca_tok"] or 0)
-        out_tok = int(row["out_tok"] or 0)
+        wc = float(row["wc"] or 0.0)
         user_msgs = int(row["user_msgs"] or 0)
         error_steps = int(row["error_steps"] or 0)
 
         top_m_row = self.conn.execute(
-            "SELECT model FROM local_turns WHERE conv_id=? ORDER BY ts DESC LIMIT 1",
+            "SELECT model, grp, SUM(weighted_cost) AS mwc FROM local_turns "
+            "WHERE conv_id=? GROUP BY model, grp ORDER BY mwc DESC LIMIT 1",
             (chosen_cid,),
         ).fetchone()
         top_model = str(top_m_row["model"]) if top_m_row else ""
+        top_grp = str(top_m_row["grp"]) if top_m_row else "gemini"
 
         t10_row = self.conn.execute(
             "SELECT COUNT(*) AS c FROM local_turns WHERE conv_id=? AND ts >= ?",
@@ -1528,19 +1531,25 @@ class QuotaStore:
         denom = in_tok + ca_tok
         cache_hit_pct = round((ca_tok / denom) * 100.0, 1) if denom > 0 else 0.0
 
+        br = burn_rates or {}
+        gw_rate = (br.get(f"{top_grp}-weekly") or {}).get("pct_per_1m_cost")
+        g5_rate = (br.get(f"{top_grp}-5h") or {}).get("pct_per_1m_cost")
+        est_weekly_pct = round((wc / 1_000_000.0) * float(gw_rate), 2) if gw_rate is not None else None
+        est_5h_pct = round((wc / 1_000_000.0) * float(g5_rate), 2) if g5_rate is not None else None
+
         flags: list[str] = []
         actions: list[dict[str, str]] = []
-        if peak_ctx >= 250_000:
+        if peak_ctx >= 500_000:
             flags.append("critical_ctx")
             actions.append({
                 "severity": "critical",
-                "text": f"Context is {peak_ctx // 1000}K -> run /compact or start a new chat immediately.",
+                "text": f"Context is {peak_ctx // 1000}K (>=500K) -> run /compact or start a new chat immediately.",
             })
-        elif peak_ctx >= 150_000:
+        elif peak_ctx >= 350_000 or (peak_ctx >= 250_000 and cache_hit_pct < 60.0 and total_turns >= 5):
             flags.append("high_ctx")
             actions.append({
                 "severity": "warn",
-                "text": f"Context is {peak_ctx // 1000}K -> consider running /compact or opening a fresh chat.",
+                "text": f"Context is {peak_ctx // 1000}K (cache {cache_hit_pct:.0f}%) -> consider running /compact or opening a fresh chat.",
             })
         if turns_10m >= 40 or (turn_ratio is not None and turn_ratio >= 25.0 and total_turns >= 25):
             flags.append("tool_loop")
@@ -1561,7 +1570,7 @@ class QuotaStore:
                 "text": f"Low cache hit ({cache_hit_pct:.0f}%) -> full input billing (~10x cost). Avoid switching models mid-thread.",
             })
         m_low = top_model.lower()
-        if any(k in m_low for k in ("neon-high", "neon-xhigh", "opus")) and total_turns >= 10:
+        if any(k in m_low for k in ("neon-high", "neon-xhigh", "opus")) and total_turns >= 20:
             flags.append("heavy_model")
             actions.append({
                 "severity": "warn",
@@ -1587,6 +1596,9 @@ class QuotaStore:
             "cache_hit_pct": cache_hit_pct,
             "error_steps": error_steps,
             "turns_last_10m": turns_10m,
+            "weighted_cost": round(wc, 1),
+            "est_weekly_pct": est_weekly_pct,
+            "est_5h_pct": est_5h_pct,
             "last_ts": float(row["last_ts"] or 0.0),
             "flags": flags,
             "actions": actions,
@@ -1600,9 +1612,9 @@ class QuotaStore:
         now = _now_ts()
         title_map = titles if titles is not None else read_local_conversation_titles()
         t0 = now - hours * 3600.0
-        hotspots = self._build_conversation_hotspots(t0, now, limit=6, titles=title_map)
-        current_chat = self._build_current_chat(now, title_map)
         burn_rates = self._compute_burn_rates(now)
+        hotspots = self._build_conversation_hotspots(t0, now, limit=6, titles=title_map)
+        current_chat = self._build_current_chat(now, title_map, burn_rates=burn_rates)
         model_breakdown = self._model_breakdown_in_range(t0, now)
         warnings: list[dict[str, Any]] = []
 

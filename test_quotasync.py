@@ -561,10 +561,10 @@ class TestV14DiagnosticsAndReports(unittest.TestCase):
                     "group": "gemini",
                     "model": "gemini-4-neon-high",
                     "tier": "Gemini Neon",
-                    "input_tokens": 180000,
-                    "cache_tokens": 100000,
+                    "input_tokens": 300000,
+                    "cache_tokens": 220000,
                     "output_tokens": 800,
-                    "weighted_cost": 195000.0,
+                    "weighted_cost": 325000.0,
                 })
             store.record_local_turns(turns)
             store.record_conv_deltas({"hotchat12345": {"user_msgs": 1, "error_steps": 12, "last_ts": now}})
@@ -723,35 +723,49 @@ class TestV141CurrentChatAndMessaging(unittest.TestCase):
             store = QuotaStore(Path(td) / "cur.db")
             now = time.time()
             turns = []
-            # 10 older turns (>48h ago) + 1 recent turn = 11 total turns; user_msgs=2 -> ratio MUST be 5.5 (not 0.5)
+            # 10 older turns (>48h ago) on Neon Medium + 1 recent cheap Helium turn = 11 total turns; user_msgs=2 -> ratio MUST be 5.5
+            # Peak ctx 210K with 90% cache hit MUST be healthy (no false-alarm /compact warning!)
             for i in range(10):
                 turns.append({
                     "conv_id": "chat_ratio_1", "step_index": i + 1, "ts": now - (3 * 86400) + i * 10, "group": "gemini",
-                    "model": "gemini-4-neon-high", "tier": "Gemini Neon",
-                    "input_tokens": 50000, "cache_tokens": 120000, "output_tokens": 200, "weighted_cost": 80000.0,
+                    "model": "gemini-4-neon-medium", "tier": "Gemini Neon",
+                    "input_tokens": 20000, "cache_tokens": 190000, "output_tokens": 200, "weighted_cost": 80000.0,
                 })
             turns.append({
                 "conv_id": "chat_ratio_1", "step_index": 11, "ts": now - 30, "group": "gemini",
-                "model": "gemini-4-neon-high", "tier": "Gemini Neon",
-                "input_tokens": 50000, "cache_tokens": 120000, "output_tokens": 200, "weighted_cost": 80000.0,
+                "model": "gemini-helium-medium", "tier": "Gemini Helium",
+                "input_tokens": 20000, "cache_tokens": 190000, "output_tokens": 200, "weighted_cost": 15000.0,
             })
             store.record_local_turns(turns)
             store.record_conv_deltas({"chat_ratio_1": {"user_msgs": 2, "error_steps": 0, "last_ts": now - 30}})
 
             titles = {"chat_ratio_1": {"title": "QuotaSync Tuning", "not_fully_idle": True, "last_modified_time": ""}}
             diag = store.get_burn_diagnostics(24, titles=titles)
-            store.close()
 
             cc = diag["current_chat"]
             self.assertIsNotNone(cc)
             self.assertEqual(cc["conv_id"], "chat_ratio_1")
             self.assertEqual(cc["title"], "QuotaSync Tuning")
             self.assertTrue(cc["not_fully_idle"])
+            # Dominant cost model must be Neon Medium, NOT the last cheap Helium turn
+            self.assertEqual(cc["top_model"], "gemini-4-neon-medium")
             self.assertEqual(cc["total_turns"], 11)
             self.assertAlmostEqual(cc["turn_ratio"], 5.5, places=1)
-            self.assertTrue(any("170K" in a["text"] or "/compact" in a["text"] for a in cc["actions"]))
-            # Hotspot also reports aligned ratio
+            # 210K with 90% cache hit is healthy (no false alarm)
+            self.assertEqual(cc["flags"], [])
+            self.assertEqual(cc["actions"][0]["severity"], "ok")
             self.assertAlmostEqual(diag["hotspots"][0]["turn_ratio"], 5.5, places=1)
+
+            # Now push context to 380K -> SHOULD trigger high_ctx & /compact recommendation
+            store.record_local_turns([{
+                "conv_id": "chat_ratio_1", "step_index": 12, "ts": now - 10, "group": "gemini",
+                "model": "gemini-4-neon-medium", "tier": "Gemini Neon",
+                "input_tokens": 30000, "cache_tokens": 350000, "output_tokens": 200, "weighted_cost": 90000.0,
+            }])
+            diag2 = store.get_burn_diagnostics(24, titles=titles)
+            store.close()
+            self.assertIn("high_ctx", diag2["current_chat"]["flags"])
+            self.assertTrue(any("/compact" in a["text"] for a in diag2["current_chat"]["actions"]))
 
     def test_partner_message_e2e_sync_and_toast(self) -> None:
         room = generate_room_code()

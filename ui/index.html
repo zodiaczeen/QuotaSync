@@ -318,7 +318,7 @@
         </div>
         <div class="bar-legend" id="diag-models" style="margin-top:10px"></div>
       </div>
-      <div class="note" style="margin-top:8px">Tip: Run <code>/compact</code> or start a fresh chat whenever context exceeds 150K tokens.</div>
+      <div class="note" style="margin-top:8px">Tip: Run <code>/compact</code> or start a fresh chat when context exceeds 350K tokens (or 250K with &lt;60% cache hit).</div>
     </div>
   </section>
 
@@ -957,10 +957,10 @@ function renderDiagnostics() {
   const pills = [];
   if (g5.available) {
     const eta = g5.est_hours_left != null ? ` (~${g5.est_hours_left}h left)` : "";
-    pills.push(`<span class="pill">5h: <strong>${g5.pct_per_hour.toFixed(1)}%/hr</strong>${esc(eta)}</span>`);
+    pills.push(`<span class="pill" title="Combined burn rate across all paired PCs on the shared 5-hour pool">Pool 5h Pace (Combined): <strong>${g5.pct_per_hour.toFixed(1)}%/hr</strong>${esc(eta)}</span>`);
   }
   if (gw.available) {
-    pills.push(`<span class="pill">Weekly: <strong>${gw.pct_per_hour.toFixed(2)}%/hr</strong></span>`);
+    pills.push(`<span class="pill" title="Combined burn rate across all paired PCs on the shared weekly pool">Pool Weekly Pace: <strong>${gw.pct_per_hour.toFixed(2)}%/hr</strong></span>`);
     if (gw.pct_per_1m_cost != null) {
       pills.push(`<span class="pill">Calib: <strong>${gw.pct_per_1m_cost}%/1M</strong></span>`);
     }
@@ -973,8 +973,15 @@ function renderDiagnostics() {
     if (!cc) {
       curEl.innerHTML = `<div class="note">No local chat turns recorded yet.</div>`;
     } else {
-      const heading = cc.title ? `${esc(cc.title)} <code style="color:var(--cyan);font-size:12px">(${esc(cc.short_id)})</code>` : `<code style="color:var(--cyan)">${esc(cc.short_id)}</code>`;
+      const displayTitle = cc.title || "Active Chat (Untitled)";
+      const heading = `${esc(displayTitle)} <code style="color:var(--cyan);font-size:12px">(${esc(cc.short_id)})</code>`;
       const liveBadge = cc.not_fully_idle ? `<span class="m-badge" style="background:rgba(61,232,143,0.18);color:#9ef7c6;border:1px solid rgba(61,232,143,0.4)">LIVE</span>` : "";
+      const estCostParts = [];
+      if (cc.est_weekly_pct != null) estCostParts.push(`~${cc.est_weekly_pct.toFixed(1)}% Weekly`);
+      if (cc.est_5h_pct != null) estCostParts.push(`~${cc.est_5h_pct.toFixed(1)}% 5h`);
+      const estCostBadge = estCostParts.length
+        ? `<span class="pill" style="padding:3px 9px;font-size:11px">Est. This Chat: <strong>${esc(estCostParts.join(" · "))}</strong></span>`
+        : "";
       const ratio = cc.turn_ratio != null ? `${cc.turn_ratio.toFixed(1)}x` : "—";
       const actionsHtml = (cc.actions || []).map(a => {
         const cls = a.severity === "critical" ? "crit" : (a.severity === "ok" ? "ok" : "");
@@ -986,6 +993,7 @@ function renderDiagnostics() {
             <strong style="font-size:14.5px">${heading}</strong>
             ${liveBadge}
             ${cc.top_model ? `<span class="tag">${esc(cc.top_model)}</span>` : ""}
+            ${estCostBadge}
           </div>
           <span class="card-sub">Active ${fmtAgo(cc.last_ts)}</span>
         </div>
@@ -1011,8 +1019,8 @@ function renderDiagnostics() {
   `).join("");
 
   const flagLabels = {
-    critical_ctx: ["CRITICAL >250K", "crit"],
-    high_ctx: ["HIGH CTX", "warn"],
+    critical_ctx: ["CRITICAL >=500K", "crit"],
+    high_ctx: ["HIGH CTX >=350K", "warn"],
     tool_loop: ["TOOL LOOP", "crit"],
     error_churn: ["ERR CHURN", "warn"],
     cache_miss: ["LOW CACHE", "warn"],
