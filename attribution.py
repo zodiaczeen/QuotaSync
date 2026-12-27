@@ -155,8 +155,20 @@ class QuotaStore:
                 notified INTEGER NOT NULL DEFAULT 0
             );
             CREATE INDEX IF NOT EXISTS idx_pmsg_ts ON partner_messages(created_at);
+
+            CREATE TABLE IF NOT EXISTS partner_msg_receipts (
+                msg_id TEXT NOT NULL,
+                device_id TEXT NOT NULL,
+                delivered_at REAL NOT NULL DEFAULT 0,
+                seen_at REAL NOT NULL DEFAULT 0,
+                PRIMARY KEY (msg_id, device_id)
+            );
             """
         )
+        try:
+            cur.execute("ALTER TABLE devices ADD COLUMN notif_status TEXT NOT NULL DEFAULT ''")
+        except sqlite3.OperationalError:
+            pass
         self.conn.commit()
         self._ensure_defaults()
 
@@ -211,6 +223,7 @@ class QuotaStore:
             "alert_threshold_pct": int(float(self.get_cfg("alert_threshold_pct", "50") or 50)),
             "alert_enabled": self.get_cfg("alert_enabled", "1") == "1",
             "auto_pause_on_limit": self.get_cfg("auto_pause_on_limit", "0") == "1",
+            "notif_status": self.get_cfg("notif_status", ""),
         }
 
     def update_settings(self, data: dict[str, Any]) -> dict[str, Any]:
@@ -239,12 +252,17 @@ class QuotaStore:
             self.set_cfg("alert_enabled", "1" if bool(data["alert_enabled"]) else "0")
         if "auto_pause_on_limit" in data:
             self.set_cfg("auto_pause_on_limit", "1" if bool(data["auto_pause_on_limit"]) else "0")
+        if "notif_status" in data:
+            ns = str(data["notif_status"] or "").strip().lower()[:16]
+            if ns in ("", "granted", "denied", "dismissed", "pending"):
+                self.set_cfg("notif_status", ns)
         self.upsert_device(
             self.get_cfg("device_id"),
             self.get_cfg("member_name"),
             self.get_cfg("member_color"),
             is_local=True,
             last_seen=_now_ts(),
+            notif_status=self.get_cfg("notif_status", ""),
         )
         return self.get_settings()
 
@@ -256,23 +274,29 @@ class QuotaStore:
         is_local: bool = False,
         last_seen: float | None = None,
         last_active: float | None = None,
+        notif_status: str | None = None,
     ) -> None:
         now = last_seen if last_seen is not None else _now_ts()
-        prev = self.conn.execute("SELECT is_local, last_active FROM devices WHERE device_id=?", (device_id,)).fetchone()
+        prev = self.conn.execute(
+            "SELECT is_local, last_active, notif_status FROM devices WHERE device_id=?",
+            (device_id,),
+        ).fetchone()
         loc_val = 1 if (is_local or (prev and prev["is_local"])) else 0
         act_val = max(float(prev["last_active"]) if prev else 0.0, float(last_active or 0.0))
+        ns_val = str(notif_status) if notif_status is not None else (str(prev["notif_status"]) if prev else "")
         self.conn.execute(
             """
-            INSERT INTO devices(device_id, name, color, is_local, last_seen, last_active)
-            VALUES(?, ?, ?, ?, ?, ?)
+            INSERT INTO devices(device_id, name, color, is_local, last_seen, last_active, notif_status)
+            VALUES(?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(device_id) DO UPDATE SET
                 name=excluded.name,
                 color=excluded.color,
                 is_local=MAX(devices.is_local, excluded.is_local),
                 last_seen=MAX(devices.last_seen, excluded.last_seen),
-                last_active=MAX(devices.last_active, excluded.last_active)
+                last_active=MAX(devices.last_active, excluded.last_active),
+                notif_status=CASE WHEN excluded.notif_status != '' THEN excluded.notif_status ELSE devices.notif_status END
             """,
-            (device_id, name[:24], color[:12], loc_val, now, act_val),
+            (device_id, name[:24], color[:12], loc_val, now, act_val, ns_val[:16]),
         )
         self.conn.commit()
 
@@ -513,18 +537,39 @@ class QuotaStore:
             ]
             for r in reversed(m_rows)
         ]
+        r_rows = self.conn.execute(
+            """
+            SELECT msg_id, device_id, delivered_at, seen_at
+            FROM partner_msg_receipts
+            WHERE MAX(delivered_at, seen_at) >= ?
+            ORDER BY MAX(delivered_at, seen_at) DESC
+            LIMIT 40
+            """,
+            (msg_cutoff,),
+        ).fetchall()
+        receipts_out = [
+            [
+                str(r["msg_id"]),
+                str(r["device_id"]),
+                round(float(r["delivered_at"] or 0.0), 1),
+                round(float(r["seen_at"] or 0.0), 1),
+            ]
+            for r in r_rows
+        ]
         return {
             "v": 1,
             "app_version": APP_VERSION,
             "device_id": dev_id,
             "name": dev["name"] if dev else self.get_cfg("member_name"),
             "color": dev["color"] if dev else self.get_cfg("member_color"),
+            "notif_status": self.get_cfg("notif_status", ""),
             "sent_at": round(_now_ts(), 1),
             "last_active": round(float(dev["last_active"]) if dev else 0.0, 1),
             "buckets": compact_buckets,
             "snaps": snaps,
             "pauses": pauses_out,
             "messages": msgs_out,
+            "receipts": receipts_out,
         }
 
     def build_compact_sync_payload(
@@ -564,6 +609,7 @@ class QuotaStore:
             is_local=False,
             last_seen=float(payload.get("sent_at") or _now_ts()),
             last_active=float(payload.get("last_active") or 0.0),
+            notif_status=str(payload.get("notif_status") or "") if "notif_status" in payload else None,
         )
 
         for row in payload.get("buckets") or []:
@@ -607,6 +653,7 @@ class QuotaStore:
             if isinstance(p, dict):
                 self.merge_pause_row(p)
 
+        now_ts = _now_ts()
         for m in payload.get("messages") or []:
             if not isinstance(m, list) or len(m) < 6:
                 continue
@@ -617,17 +664,84 @@ class QuotaStore:
             if not mid_s or not body_s or not fdev_s:
                 continue
             notified = 1 if fdev_s == local_dev else 0
-            self.conn.execute(
+            cur = self.conn.execute(
                 """
                 INSERT OR IGNORE INTO partner_messages
                 (msg_id, created_at, from_device, from_name, to_device, body, notified)
                 VALUES (?, ?, ?, ?, ?, ?, ?)
                 """,
-                (mid_s, float(cts or _now_ts()), fdev_s, str(fname or "Partner")[:24], str(tdev or ""), body_s, notified),
+                (mid_s, float(cts or now_ts), fdev_s, str(fname or "Partner")[:24], str(tdev or ""), body_s, notified),
+            )
+            if fdev_s != local_dev:
+                self.conn.execute(
+                    """
+                    INSERT INTO partner_msg_receipts(msg_id, device_id, delivered_at, seen_at)
+                    VALUES (?, ?, ?, 0)
+                    ON CONFLICT(msg_id, device_id) DO UPDATE SET
+                        delivered_at=CASE WHEN partner_msg_receipts.delivered_at > 0 THEN partner_msg_receipts.delivered_at ELSE excluded.delivered_at END
+                    """,
+                    (mid_s, local_dev, now_ts),
+                )
+
+        for rc in payload.get("receipts") or []:
+            if not isinstance(rc, list) or len(rc) < 4:
+                continue
+            mid_s = str(rc[0] or "").strip()
+            dev_s = str(rc[1] or "").strip()
+            del_ts = float(rc[2] or 0.0)
+            seen_ts = float(rc[3] or 0.0)
+            if not mid_s or not dev_s:
+                continue
+            self.conn.execute(
+                """
+                INSERT INTO partner_msg_receipts(msg_id, device_id, delivered_at, seen_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(msg_id, device_id) DO UPDATE SET
+                    delivered_at=MAX(partner_msg_receipts.delivered_at, excluded.delivered_at),
+                    seen_at=MAX(partner_msg_receipts.seen_at, excluded.seen_at)
+                """,
+                (mid_s, dev_s, del_ts, seen_ts),
             )
 
         self.conn.commit()
         return True
+
+    def mark_partner_messages_seen(self, msg_ids: list[str]) -> int:
+        if not msg_ids:
+            return 0
+        local_dev = self.get_cfg("device_id")
+        now_ts = _now_ts()
+        updated = 0
+        for mid in msg_ids:
+            mid_s = str(mid or "").strip()
+            if not mid_s:
+                continue
+            row = self.conn.execute(
+                "SELECT from_device FROM partner_messages WHERE msg_id=?",
+                (mid_s,),
+            ).fetchone()
+            if not row or row["from_device"] == local_dev:
+                continue
+            prev = self.conn.execute(
+                "SELECT seen_at FROM partner_msg_receipts WHERE msg_id=? AND device_id=?",
+                (mid_s, local_dev),
+            ).fetchone()
+            if prev and float(prev["seen_at"] or 0.0) > 0.0:
+                continue
+            self.conn.execute(
+                """
+                INSERT INTO partner_msg_receipts(msg_id, device_id, delivered_at, seen_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(msg_id, device_id) DO UPDATE SET
+                    delivered_at=CASE WHEN partner_msg_receipts.delivered_at > 0 THEN partner_msg_receipts.delivered_at ELSE excluded.delivered_at END,
+                    seen_at=MAX(partner_msg_receipts.seen_at, excluded.seen_at)
+                """,
+                (mid_s, local_dev, now_ts, now_ts),
+            )
+            updated += 1
+        if updated > 0:
+            self.conn.commit()
+        return updated
 
     def send_partner_message(self, body: str, to_device: str = "") -> dict[str, Any]:
         clean = str(body or "").strip()[:240]
@@ -664,6 +778,19 @@ class QuotaStore:
         for r in rows:
             d = dict(r)
             d["is_local"] = (d["from_device"] == local_dev)
+            rc = self.conn.execute(
+                """
+                SELECT MAX(delivered_at) AS d_at, MAX(seen_at) AS s_at
+                FROM partner_msg_receipts
+                WHERE msg_id=? AND device_id != ?
+                """,
+                (d["msg_id"], d["from_device"]),
+            ).fetchone()
+            d_at = float(rc["d_at"] or 0.0) if rc else 0.0
+            s_at = float(rc["s_at"] or 0.0) if rc else 0.0
+            d["delivered_at"] = d_at
+            d["seen_at"] = s_at
+            d["status"] = "seen" if s_at > 0 else ("delivered" if d_at > 0 else "sent")
             out.append(d)
         return out
 

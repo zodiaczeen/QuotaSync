@@ -166,9 +166,23 @@
   .cur-tile strong { font-size: 16px; color: #eef5ff; }
   .emoji-chip { border: 1px solid var(--card-border); background: rgba(255,255,255,0.05); color: #eef5ff; font-size: 12.5px; font-weight: 600; padding: 4px 9px; border-radius: 999px; cursor: pointer; transition: 0.15s; }
   .emoji-chip:hover { background: rgba(56,232,255,0.18); border-color: rgba(56,232,255,0.45); }
-  .pmsg-list { display: flex; flex-direction: column; gap: 5px; margin-top: 10px; max-height: 150px; overflow-y: auto; }
-  .pmsg-item { display: flex; align-items: baseline; gap: 8px; font-size: 12.5px; padding: 5px 9px; border-radius: 8px; background: rgba(8, 13, 24, 0.55); border: 1px solid rgba(255,255,255,0.05); }
-  .pmsg-item .pmsg-meta { margin-left: auto; font-size: 10.5px; color: var(--muted); white-space: nowrap; }
+  .pmsg-list { display: flex; flex-direction: column; gap: 6px; margin-top: 10px; max-height: 170px; overflow-y: auto; padding-right: 2px; }
+  .pmsg-item { display: flex; align-items: center; gap: 8px; font-size: 12.5px; padding: 6px 10px; border-radius: 8px; background: rgba(8, 13, 24, 0.55); border: 1px solid rgba(255,255,255,0.05); }
+  .pmsg-item .pmsg-meta { margin-left: auto; font-size: 10.5px; color: var(--muted); white-space: nowrap; display: inline-flex; align-items: center; gap: 5px; }
+  .tick { font-size: 12px; font-weight: 900; letter-spacing: -2px; padding-right: 2px; }
+  .tick.sent { color: #64748b; }
+  .tick.delivered { color: #cbd5e1; }
+  .tick.seen { color: #38e8ff; text-shadow: 0 0 8px rgba(56, 232, 255, 0.55); }
+  .tick-bar-wrap { margin-top: 8px; padding: 7px 10px; border-radius: 9px; background: rgba(8, 13, 24, 0.6); border: 1px solid rgba(255,255,255,0.06); }
+  .tick-bar-head { display: flex; justify-content: space-between; align-items: center; font-size: 11px; color: var(--muted); margin-bottom: 5px; gap: 8px; }
+  .tick-bar-track { height: 5px; border-radius: 999px; background: rgba(255,255,255,0.08); overflow: hidden; }
+  .tick-bar-fill { height: 100%; border-radius: 999px; transition: width 0.35s ease, background 0.35s ease; }
+  .tick-bar-fill.sent { width: 33%; background: #64748b; }
+  .tick-bar-fill.delivered { width: 66%; background: #cbd5e1; }
+  .tick-bar-fill.seen { width: 100%; background: linear-gradient(90deg, #38e8ff, #60a5fa); box-shadow: 0 0 10px rgba(56, 232, 255, 0.55); }
+  .notif-badge { display: inline-flex; align-items: center; gap: 5px; font-size: 10.5px; font-weight: 700; padding: 2px 8px; border-radius: 999px; border: 1px solid var(--card-border); }
+  .notif-badge.on { background: rgba(61,232,143,0.12); border-color: rgba(61,232,143,0.35); color: #9ef7c6; }
+  .notif-badge.off { background: rgba(255,170,66,0.12); border-color: rgba(255,170,66,0.35); color: #ffd9a8; }
 
   /* Chart */
   .chart-wrap { width: 100%; overflow: hidden; }
@@ -234,6 +248,7 @@
   </header>
 
   <div id="update-banner" class="banner ok" hidden></div>
+  <div id="notif-perm-banner" class="banner" style="background:rgba(56,232,255,0.09);border-color:rgba(56,232,255,0.35);color:#d7f6ff" hidden></div>
   <div id="pause-banner" class="banner" style="background:rgba(255,107,107,0.14);border-color:rgba(255,107,107,0.45);color:#ffd4d4" hidden></div>
   <div id="alert-banner" class="banner" hidden></div>
   <div id="pair-banner" class="banner" hidden></div>
@@ -272,7 +287,10 @@
     <div class="card section" id="card-partner-msg">
       <div class="section-bar" style="margin-bottom:8px">
         <div>
-          <h2>Ping Partner (Windows Notification)</h2>
+          <div class="inline" style="gap:8px;flex-wrap:wrap">
+            <h2>Ping Partner (Windows Notification)</h2>
+            <span id="partner-notif-badge"></span>
+          </div>
           <span class="card-sub" id="partner-msg-sub">Send a quick text or emoji straight to your partner's Windows notifications (E2E encrypted).</span>
         </div>
         <div class="inline" style="flex-wrap:wrap" id="emoji-chips">
@@ -290,6 +308,7 @@
         <input class="input" id="inp-partner-msg" maxlength="240" placeholder="Send a text or emoji to partner's Windows notifications...">
         <button type="button" class="btn" id="btn-send-msg">Send</button>
       </div>
+      <div id="pmsg-tick-bar" class="tick-bar-wrap" hidden></div>
       <div class="pmsg-list" id="partner-msg-list"></div>
     </div>
 
@@ -462,6 +481,9 @@ let ACTIVE_TL = "5h";
 let ACTIVE_DIAG = "current";
 let SELECTED_COLOR = "#38e8ff";
 let FAIL_COUNT = 0;
+let WAS_DISCONNECTED = false;
+const SHOWN_BROWSER_NOTIFS = new Set();
+const SENT_SEEN_IDS = new Set();
 
 function esc(s) {
   return String(s ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
@@ -835,6 +857,7 @@ function renderAll(st) {
   const devs = st.devices || [];
 
   renderUpdateBanner();
+  renderNotifPermissionBanner(st);
   renderPauseAndAlerts(st);
 
   const dot = $("#sync-dot");
@@ -889,8 +912,13 @@ async function fetchState() {
   try {
     const r = await fetch("/api/state", { cache: "no-store" });
     if (r.ok) {
+      const data = await r.json();
+      if (WAS_DISCONNECTED || (STATE?.app_version && data?.app_version && STATE.app_version !== data.app_version)) {
+        location.reload();
+        return;
+      }
       FAIL_COUNT = 0;
-      renderAll(await r.json());
+      renderAll(data);
       return;
     }
     FAIL_COUNT += 1;
@@ -898,23 +926,111 @@ async function fetchState() {
     FAIL_COUNT += 1;
   }
   if (FAIL_COUNT >= 2) {
-    if (STATE?.update_status?.applying) {
-      $("#sync-text").textContent = "Restarting into updated QuotaSync...";
-      try { window.close(); } catch {}
-    } else {
-      $("#sync-dot").className = "dot err";
-      $("#sync-text").textContent = "Disconnected — reopen QuotaSync.exe";
-      const banner = $("#pair-banner");
-      banner.hidden = false;
-      banner.className = "banner";
-      banner.innerHTML = `<span><strong>QuotaSync background app stopped.</strong> Close this window and reopen QuotaSync.exe.</span>`;
+    WAS_DISCONNECTED = true;
+    $("#sync-dot").className = "dot warn";
+    $("#sync-text").textContent = "Restarting & reconnecting...";
+    const banner = $("#pair-banner");
+    banner.hidden = false;
+    banner.className = "banner ok";
+    banner.innerHTML = `<span><strong>Updating / restarting QuotaSync...</strong> This window will reconnect and reload automatically.</span>`;
+  }
+}
+
+function playSoftPing() {
+  try {
+    const ctx = new (window.AudioContext || window.webkitAudioContext)();
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = "sine";
+    osc.frequency.setValueAtTime(740, ctx.currentTime);
+    osc.frequency.exponentialRampToValueAtTime(1046, ctx.currentTime + 0.12);
+    gain.gain.setValueAtTime(0.08, ctx.currentTime);
+    gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.25);
+    osc.connect(gain);
+    gain.connect(ctx.destination);
+    osc.start();
+    osc.stop(ctx.currentTime + 0.26);
+  } catch {}
+}
+
+async function saveNotifStatus(statusVal) {
+  try {
+    const r = await fetch("/api/settings", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ notif_status: statusVal }),
+    });
+    if (r.ok) renderAll(await r.json());
+  } catch {}
+}
+
+async function requestWindowsNotifPermission() {
+  let perm = "granted";
+  if ("Notification" in window) {
+    try {
+      perm = await Notification.requestPermission();
+    } catch {
+      perm = "granted";
     }
   }
+  if (perm === "granted") {
+    try {
+      new Notification("QuotaSync Notifications Enabled", {
+        body: "You'll now get live Windows notifications & emojis from your partner!",
+      });
+    } catch {}
+    await fetch("/api/alerts/test", { method: "POST" }).catch(() => {});
+    await saveNotifStatus("granted");
+    toast("Windows notifications enabled!");
+  } else {
+    await saveNotifStatus("denied");
+    toast("Browser notifications blocked — native Windows toast fallback stays active.");
+  }
+}
+
+function renderNotifPermissionBanner(st) {
+  const banner = $("#notif-perm-banner");
+  if (!banner) return;
+  const saved = st?.settings?.notif_status || "";
+  const browserPerm = ("Notification" in window) ? Notification.permission : "unsupported";
+  if (saved === "granted" && (browserPerm === "granted" || browserPerm === "unsupported")) {
+    banner.hidden = true;
+    return;
+  }
+  if (saved === "dismissed") {
+    banner.hidden = true;
+    return;
+  }
+  const partner = (st?.devices || []).find(d => !d.is_local);
+  const who = partner ? esc(partner.name) : "your partner";
+  banner.hidden = false;
+  banner.innerHTML = `<span><strong>Allow Windows Notifications from ${who}?</strong> Enable instant desktop alerts for messages, emojis &amp; quota limits.</span><div class="inline"><button type="button" class="btn" id="btn-allow-notif">Enable Notifications</button><button type="button" class="btn btn-ghost" id="btn-dismiss-notif">Not Now</button></div>`;
+  const allowBtn = banner.querySelector("#btn-allow-notif");
+  if (allowBtn) allowBtn.addEventListener("click", requestWindowsNotifPermission);
+  const noBtn = banner.querySelector("#btn-dismiss-notif");
+  if (noBtn) noBtn.addEventListener("click", () => saveNotifStatus("dismissed"));
+}
+
+function flushSeenPartnerMessages() {
+  if (document.visibilityState !== "visible") return;
+  const msgs = STATE?.partner_messages || [];
+  const toMark = msgs
+    .filter(m => !m.is_local && m.status !== "seen" && !SENT_SEEN_IDS.has(m.msg_id))
+    .map(m => m.msg_id);
+  if (!toMark.length) return;
+  toMark.forEach(id => SENT_SEEN_IDS.add(id));
+  fetch("/api/messages/seen", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ msg_ids: toMark }),
+  }).catch(() => {});
 }
 
 function renderPartnerMessages() {
   const listEl = $("#partner-msg-list");
   const subEl = $("#partner-msg-sub");
+  const badgeEl = $("#partner-notif-badge");
+  const barEl = $("#pmsg-tick-bar");
   if (!listEl) return;
   const devs = STATE?.devices || [];
   const partner = devs.find(d => !d.is_local);
@@ -923,7 +1039,56 @@ function renderPartnerMessages() {
       ? `Direct to ${partner.name} (last seen ${fmtAgo(partner.last_seen)}) — E2E encrypted.`
       : "Pair with your partner to send direct Windows notifications & emojis.";
   }
-  const msgs = (STATE?.partner_messages || []).slice(0, 6);
+  if (badgeEl) {
+    if (!partner) {
+      badgeEl.innerHTML = "";
+    } else if (partner.notif_status === "granted") {
+      badgeEl.innerHTML = `<span class="notif-badge on">🔔 ${esc(partner.name)}: Notifications ON</span>`;
+    } else {
+      badgeEl.innerHTML = `<span class="notif-badge off">🔕 ${esc(partner.name)}: Waiting for notification permission</span>`;
+    }
+  }
+
+  const msgs = (STATE?.partner_messages || []).slice(0, 8);
+  // Fire browser Notification backup for brand-new incoming partner messages
+  const nowSec = Date.now() / 1000;
+  for (const m of msgs) {
+    if (!m.is_local && !SHOWN_BROWSER_NOTIFS.has(m.msg_id)) {
+      SHOWN_BROWSER_NOTIFS.add(m.msg_id);
+      if (nowSec - Number(m.created_at || 0) < 120) {
+        if ("Notification" in window && Notification.permission === "granted") {
+          try { new Notification(`QuotaSync: ${m.from_name}`, { body: m.body }); } catch {}
+        }
+        playSoftPing();
+      }
+    }
+  }
+  flushSeenPartnerMessages();
+
+  // Blue Tick Bar for latest message sent by THIS PC
+  const lastMine = msgs.find(m => m.is_local);
+  if (barEl) {
+    if (!lastMine) {
+      barEl.hidden = true;
+    } else {
+      barEl.hidden = false;
+      const st = lastMine.status || "sent";
+      const pName = partner ? partner.name : "partner";
+      const tickHtml = st === "seen"
+        ? `<span class="tick seen">✓✓</span> <strong style="color:#38e8ff">Seen by ${esc(pName)}</strong> (${fmtAgo(lastMine.seen_at)})`
+        : (st === "delivered"
+          ? `<span class="tick delivered">✓✓</span> <strong style="color:#e2efff">Delivered to ${esc(pName)}'s PC</strong> (${fmtAgo(lastMine.delivered_at)})`
+          : `<span class="tick sent">✓</span> <span>Sent — waiting for ${esc(pName)}'s PC to receive</span>`);
+      barEl.innerHTML = `
+        <div class="tick-bar-head">
+          <span>${tickHtml}</span>
+          <span>"${esc(lastMine.body.slice(0, 26))}${lastMine.body.length > 26 ? "…" : ""}"</span>
+        </div>
+        <div class="tick-bar-track"><div class="tick-bar-fill ${st}"></div></div>
+      `;
+    }
+  }
+
   if (!msgs.length) {
     listEl.innerHTML = `<div class="note">No messages yet. Tap an emoji or type a message above!</div>`;
     return;
@@ -931,12 +1096,18 @@ function renderPartnerMessages() {
   listEl.innerHTML = msgs.map(m => {
     const dev = devs.find(d => d.device_id === m.from_device) || { is_local: m.is_local, color: m.is_local ? "#38e8ff" : "#ff6ec7" };
     const col = memberDisplayColor(dev, devs);
+    let tick = "";
+    if (m.is_local) {
+      if (m.status === "seen") tick = `<span class="tick seen" title="Seen by partner">✓✓</span>`;
+      else if (m.status === "delivered") tick = `<span class="tick delivered" title="Delivered to partner's PC">✓✓</span>`;
+      else tick = `<span class="tick sent" title="Sent">✓</span>`;
+    }
     return `
       <div class="pmsg-item">
         <span class="leg-dot" style="background:${esc(col)};flex-shrink:0"></span>
         <strong style="color:${esc(col)};white-space:nowrap">${esc(m.from_name)}</strong>
         <span style="word-break:break-word">${esc(m.body)}</span>
-        <span class="pmsg-meta">${fmtAgo(m.created_at)}</span>
+        <span class="pmsg-meta">${fmtAgo(m.created_at)} ${tick}</span>
       </div>
     `;
   }).join("");
@@ -1328,6 +1499,8 @@ $("#btn-test-toast").addEventListener("click", async () => {
   if (r.ok) toast("Sent Windows test notification!");
 });
 
+window.addEventListener("focus", flushSeenPartnerMessages);
+document.addEventListener("visibilitychange", flushSeenPartnerMessages);
 window.addEventListener("pagehide", () => {
   try { navigator.sendBeacon("/api/window-closing", "{}"); } catch {}
 });

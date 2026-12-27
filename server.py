@@ -157,8 +157,8 @@ class SyncEngine:
             if not latest or latest == self._cancelled_version:
                 return
             if float(self.update_status.get("auto_update_at") or 0.0) <= 0.0:
-                self.update_status["auto_update_at"] = time.time() + 8.0
-                self.update_status["status_msg"] = f"Auto-updating to {latest} in 8s..."
+                self.update_status["auto_update_at"] = time.time() + 3.0
+                self.update_status["status_msg"] = f"Auto-updating to {latest} in 3s..."
 
     def start(self) -> None:
         if self._thread is not None and self._thread.is_alive():
@@ -237,11 +237,11 @@ class SyncEngine:
                     self._scan_transcripts()
                 if now - self._last_agy >= 60.0:
                     self._poll_agy()
-                if now - self._last_sync >= 15.0:
-                    self._room_sync(force_push=self._dirty_push and (now - float(self.sync_status["last_push"]) >= 10.0))
+                if now - self._last_sync >= 20.0:
+                    self._room_sync(force_push=self._dirty_push and (now - float(self.sync_status["last_push"]) >= 30.0))
                 if now - self._last_pdf_gen >= 600.0:
                     self._maybe_auto_pdf(force=False)
-                if now - self._last_update_check >= 300.0:
+                if now - self._last_update_check >= 60.0:
                     self._check_update()
                 with self.lock:
                     due = (
@@ -360,7 +360,10 @@ class SyncEngine:
                     toasts.append((title, body))
 
             # Deliver newly received direct partner text / emoji messages
-            for pm in self.store.pop_unnotified_partner_messages(max_age_secs=3600.0):
+            new_pms = self.store.pop_unnotified_partner_messages(max_age_secs=3600.0)
+            if new_pms:
+                self._dirty_push = True  # push delivered receipts back to sender right away
+            for pm in new_pms:
                 toasts.append((f"QuotaSync: {pm['from_name']}", pm["body"]))
 
         for t, b in toasts:
@@ -419,7 +422,7 @@ class SyncEngine:
             err = (err + " | " if err else "") + f"Pull: {str(exc)[:140]}"
 
         with self.lock:
-            self._last_sync = now
+            self._last_sync = now + (45.0 if "429" in err else 0.0)
             self.sync_status["last_sync"] = time.time()
             self.sync_status["last_error"] = err
             self.sync_status["state"] = "error" if err else "ok"
@@ -705,6 +708,21 @@ def make_server(engine: SyncEngine, port: int = 0, on_shutdown=None) -> Threadin
                         kwargs={"force_push": True, "full_backfill": False},
                         daemon=True,
                     ).start()
+                    self._send_json(engine.get_state())
+                    return
+                if path == "/api/messages/seen":
+                    body = self._read_json()
+                    ids = body.get("msg_ids") or []
+                    with engine.lock:
+                        changed = engine.store.mark_partner_messages_seen(ids)
+                        if changed > 0:
+                            engine._dirty_push = True
+                    if changed > 0:
+                        threading.Thread(
+                            target=engine._room_sync,
+                            kwargs={"force_push": True, "full_backfill": False},
+                            daemon=True,
+                        ).start()
                     self._send_json(engine.get_state())
                     return
                 self.send_error(404)

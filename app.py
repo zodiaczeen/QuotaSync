@@ -14,6 +14,8 @@ from pathlib import Path
 from attribution import QuotaStore, default_data_dir
 from server import SyncEngine, make_server
 
+DEFAULT_APP_PORT = 17321
+
 
 def find_browser_exe() -> str | None:
     candidates = [
@@ -76,7 +78,11 @@ def main() -> int:
         if not args.headless and port_ref[0]:
             _close_app_browser_window(port_ref[0])
 
-    httpd = make_server(engine, port=args.port, on_shutdown=do_shutdown)
+    try:
+        target_port = args.port if args.port else DEFAULT_APP_PORT
+        httpd = make_server(engine, port=target_port, on_shutdown=do_shutdown)
+    except OSError:
+        httpd = make_server(engine, port=0, on_shutdown=do_shutdown)
     server_ref.append(httpd)
     actual_port = httpd.server_address[1]
     port_ref[0] = actual_port
