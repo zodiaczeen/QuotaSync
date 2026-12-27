@@ -14,8 +14,15 @@ os.environ["QUOTASYNC_NO_TOAST"] = "1"
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from attribution import QuotaStore
-from collector import classify_model, compute_turn_cost, scan_local_transcripts, surface_label_for_subdir
+from collector import (
+    classify_model,
+    compute_turn_cost,
+    scan_local_transcripts,
+    scan_local_transcripts_with_diagnostics,
+    surface_label_for_subdir,
+)
 from crypto_sync import (
+    INLINE_SAFE_BYTES,
     RoomSyncClient,
     decrypt_payload,
     derive_room_keys,
@@ -292,7 +299,7 @@ class TestV12AutoUpdate(unittest.TestCase):
                 def push_state(self, room, payload):
                     pass
 
-                def pull_messages(self, room, since="all"):
+                def pull_messages(self, room, since="all", seen_ids=None):
                     return [{"v": 1, "device_id": "peer123", "name": "GF", "color": "#ff6ec7", "app_version": "9.9.9", "buckets": [], "snaps": []}]
 
             class ImmediateThread:
@@ -411,6 +418,265 @@ class TestV13AlertsAndPauses(unittest.TestCase):
             self.assertEqual(len(me.get_active_pauses()), 1)
             me.record_quota_snapshot(now + 60, {"gemini-5h": {"group": "gemini", "window": "5h", "remaining_fraction": 1.0, "reset_time": "2026-12-27T13:00:00Z", "reset_ts": now + 32400}}, "local")
             self.assertEqual(me.get_active_pauses(), [])
+
+            me.close()
+            gf.close()
+
+
+class TestV14DiagnosticsAndReports(unittest.TestCase):
+    def test_ntfy_attachment_pull_seen_cache_and_origin_guard(self) -> None:
+        room = generate_room_code()
+        payload_att = {"v": 1, "device_id": "attdev", "name": "GF", "color": "#ff6ec7", "buckets": [], "snaps": []}
+        tok_att = encrypt_payload(payload_att, room)
+        payload_evil = {"v": 1, "device_id": "evildev", "name": "Evil", "color": "#ff0000", "buckets": [], "snaps": []}
+        tok_evil = encrypt_payload(payload_evil, room)
+
+        env_lines = "\n".join([
+            json.dumps({
+                "id": "msg_att_1",
+                "event": "message",
+                "time": 1000,
+                "message": "You received a file: sync.txt",
+                "attachment": {"url": "https://ntfy.sh/file/abc123.txt"},
+            }),
+            json.dumps({
+                "id": "msg_evil_1",
+                "event": "message",
+                "time": 1001,
+                "message": "file",
+                "attachment": {"url": "https://evil.example.com/payload.txt"},
+            }),
+        ])
+        downloaded_urls: list[str] = []
+
+        class FakeResp:
+            def __init__(self, body: str):
+                self._body = body.encode("utf-8")
+
+            def read(self, n: int = -1) -> bytes:
+                return self._body if n < 0 else self._body[:n]
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        def fake_urlopen(req, context=None, timeout=10):
+            url = req.full_url if hasattr(req, "full_url") else str(req)
+            if "/json?poll=1" in url:
+                return FakeResp(env_lines)
+            downloaded_urls.append(url)
+            if url == "https://ntfy.sh/file/abc123.txt":
+                return FakeResp(tok_att)
+            return FakeResp(tok_evil)
+
+        client = RoomSyncClient("https://ntfy.sh")
+        seen: set[str] = set()
+        with mock.patch("crypto_sync.urllib.request.urlopen", side_effect=fake_urlopen):
+            msgs1 = client.pull_messages(room, since="all", seen_ids=seen)
+            msgs2 = client.pull_messages(room, since="all", seen_ids=seen)
+
+        self.assertEqual(len(msgs1), 1)
+        self.assertEqual(msgs1[0]["device_id"], "attdev")
+        self.assertEqual(downloaded_urls, ["https://ntfy.sh/file/abc123.txt"])
+        self.assertIn("msg_att_1", seen)
+        # Second poll skips cached msg_att_1 and does NOT re-download attachment
+        self.assertEqual(msgs2, [])
+        self.assertEqual(len(downloaded_urls), 1)
+
+    def test_compact_sync_payload_stays_inline(self) -> None:
+        room = generate_room_code()
+        with tempfile.TemporaryDirectory() as td:
+            store = QuotaStore(Path(td) / "cmp.db")
+            now = time.time()
+            # Insert many distinct 5-minute buckets so full payload exceeds INLINE_SAFE_BYTES
+            turns = []
+            for i in range(400):
+                turns.append({
+                    "conv_id": f"c{i}", "step_index": 1, "ts": now - (i * 310), "group": "gemini",
+                    "model": f"gemini-4-neon-high", "tier": f"Tier-{i % 17}",
+                    "input_tokens": 1000 + i * 13, "cache_tokens": 5000 + i * 29,
+                    "output_tokens": 200 + i * 7, "weighted_cost": 1000.0 + i * 41.0,
+                })
+            store.record_local_turns(turns)
+            store.record_quota_snapshot(now, {"gemini-5h": {"group": "gemini", "window": "5h", "remaining_fraction": 0.75, "reset_time": "2026-12-27T08:00:00Z", "reset_ts": now + 14400}}, "local")
+
+            compact = store.build_compact_sync_payload(room, lookback_days=2, max_bytes=INLINE_SAFE_BYTES)
+            tok_len = len(encrypt_payload(compact, room))
+            store.close()
+            self.assertLessEqual(tok_len, INLINE_SAFE_BYTES)
+            self.assertEqual(len(compact["snaps"]), 1)
+
+    def test_collector_diagnostics_counts_without_text(self) -> None:
+        secret = "SUPER_SECRET_ERROR_OR_PROMPT_TEXT"
+        with tempfile.TemporaryDirectory() as td:
+            log_dir = Path(td) / "conv-diag" / ".system_generated" / "logs"
+            log_dir.mkdir(parents=True)
+            tf = log_dir / "transcript.jsonl"
+            lines = [
+                json.dumps({"step_index": 1, "source": "USER_EXPLICIT", "created_at": "2026-12-26T18:00:00Z", "content": secret}),
+                json.dumps({"step_index": 2, "source": "MODEL", "created_at": "2026-12-26T18:00:05Z", "model": "gemini-4-neon-high", "input_tokens": 1000, "cache_read_tokens": 2000, "output_tokens": 100, "content": secret}),
+                json.dumps({"step_index": 3, "source": "MODEL", "created_at": "2026-12-26T18:00:06Z", "error": secret, "exit_code": 1}),
+            ]
+            tf.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+            turns, deltas, _ = scan_local_transcripts_with_diagnostics({}, brain_dir=Path(td))
+            self.assertEqual(len(turns), 1)
+            self.assertEqual(deltas["conv-diag"]["user_msgs"], 1)
+            self.assertEqual(deltas["conv-diag"]["error_steps"], 1)
+            self.assertNotIn(secret, json.dumps(turns))
+            self.assertNotIn(secret, json.dumps(deltas))
+
+    def test_historical_daily_summary_anchors_snapshots(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            store = QuotaStore(Path(td) / "hist.db")
+            # Past date: 2026-12-20 noon local
+            from datetime import datetime
+            day_dt = datetime(2026, 12, 20, 12, 0, 0).astimezone()
+            ts_past = day_dt.timestamp()
+            ts_now = time.time()
+
+            store.record_quota_snapshot(ts_past, {"gemini-5h": {"group": "gemini", "window": "5h", "remaining_fraction": 0.40, "reset_time": "2026-12-20T15:00:00Z", "reset_ts": ts_past + 10800}}, "local")
+            store.record_quota_snapshot(ts_now, {"gemini-5h": {"group": "gemini", "window": "5h", "remaining_fraction": 0.90, "reset_time": "2026-12-27T15:00:00Z", "reset_ts": ts_now + 10800}}, "local")
+
+            s_past = store.get_daily_summary("2026-12-20")
+            store.close()
+            self.assertTrue(s_past["windows"]["gemini-5h"]["available"])
+            self.assertAlmostEqual(s_past["windows"]["gemini-5h"]["remaining_pct"], 40.0, places=1)
+
+    def test_burn_diagnostics_flags_alerts_and_pdf(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            store = QuotaStore(Path(td) / "diag.db")
+            store.update_settings({"member_name": "Ayush", "alert_enabled": True})
+            now = time.time()
+            # Build a heavy conversation triggering critical_ctx, tool_loop, error_churn, cache_miss, heavy_model
+            turns = []
+            for i in range(42):
+                turns.append({
+                    "conv_id": "hotchat12345",
+                    "step_index": i + 1,
+                    "ts": now - (i * 5),
+                    "group": "gemini",
+                    "model": "gemini-4-neon-high",
+                    "tier": "Gemini Neon",
+                    "input_tokens": 180000,
+                    "cache_tokens": 100000,
+                    "output_tokens": 800,
+                    "weighted_cost": 195000.0,
+                })
+            store.record_local_turns(turns)
+            store.record_conv_deltas({"hotchat12345": {"user_msgs": 1, "error_steps": 12, "last_ts": now}})
+            store.record_quota_snapshot(now - 600, {"gemini-5h": {"group": "gemini", "window": "5h", "remaining_fraction": 0.95, "reset_time": "2026-12-27T09:00:00Z", "reset_ts": now + 14400}}, "local")
+            store.record_quota_snapshot(now, {"gemini-5h": {"group": "gemini", "window": "5h", "remaining_fraction": 0.70, "reset_time": "2026-12-27T09:00:00Z", "reset_ts": now + 14400}}, "local")
+
+            diag = store.get_burn_diagnostics(24)
+            self.assertEqual(len(diag["hotspots"]), 1)
+            flags = set(diag["hotspots"][0]["flags"])
+            self.assertIn("critical_ctx", flags)
+            self.assertIn("tool_loop", flags)
+            self.assertIn("error_churn", flags)
+            self.assertIn("cache_miss", flags)
+            self.assertIn("heavy_model", flags)
+            self.assertGreater(diag["burn_rates"]["gemini-5h"]["pct_per_hour"], 0.0)
+
+            engine = SyncEngine(store)
+            toasts = []
+            with mock.patch("server.send_windows_toast", side_effect=lambda t, b: toasts.append((t, b))):
+                engine._evaluate_alerts_and_pauses()
+                count1 = len(toasts)
+                engine._evaluate_alerts_and_pauses()  # deduplicated!
+                count2 = len(toasts)
+            self.assertGreaterEqual(count1, 1)
+            self.assertEqual(count1, count2)
+
+            out_pdf = Path(td) / "QuotaSync_v14.pdf"
+            generate_daily_pdf(store, out_path=out_pdf)
+            raw = out_pdf.read_bytes()
+            store.close()
+            self.assertTrue(raw.startswith(b"%PDF-1.4"))
+            self.assertTrue(raw.rstrip().endswith(b"%%EOF"))
+            self.assertIn(b"QUOTA BURN HOTSPOTS", raw)
+            self.assertIn(b"MODEL TIER BREAKDOWN", raw)
+            self.assertIn(b"ALERTS & INCIDENTS", raw)
+
+    def test_ui_contains_pairing_and_diagnostics_elements(self) -> None:
+        html = (Path(__file__).resolve().parent / "ui" / "index.html").read_text(encoding="utf-8")
+        self.assertIn('id="btn-banner-join"', html)
+        self.assertIn('id="btn-paste-join"', html)
+        self.assertIn('id="card-diagnostics"', html)
+        self.assertIn("openPairAndFocusRoom", html)
+        self.assertIn("memberDisplayColor", html)
+        self.assertIn("Est. Pending Sync", html)
+
+    def test_snapshot_dedup_prevents_historical_duplicates(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            store = QuotaStore(Path(td) / "dedup.db")
+            t0 = 1798300000.0
+            rtime = "2026-12-27T09:47:26Z"
+            snap1 = {"gemini-5h": {"group": "gemini", "window": "5h", "remaining_fraction": 0.90, "reset_time": rtime, "reset_ts": t0 + 18000}}
+            snap2 = {"gemini-5h": {"group": "gemini", "window": "5h", "remaining_fraction": 0.85, "reset_time": rtime, "reset_ts": t0 + 18000}}
+            store.record_quota_snapshot(t0, snap1, "local")
+            store.record_quota_snapshot(t0 + 120, snap2, "local")
+            # Re-insert older snapshot (simulates re-pulling from peer)
+            store.record_quota_snapshot(t0 + 5, snap1, "peer")
+            cnt = store.conn.execute("SELECT COUNT(*) AS c FROM quota_snapshots WHERE bucket_id='gemini-5h'").fetchone()["c"]
+            store.close()
+            self.assertEqual(cnt, 2)
+
+    def test_calibrated_stale_partner_capping_and_reconcile(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            me = QuotaStore(Path(td) / "me.db")
+            gf = QuotaStore(Path(td) / "gf.db")
+            me.update_settings({"member_name": "Ayush", "member_color": "#38e8ff"})
+            gf.update_settings({"member_name": "GF", "member_color": "#38e8ff"})
+
+            t0 = 1798300000.0
+            rtime = "2026-12-27T09:47:26Z"
+            rts = t0 + 18000.0
+
+            # Interval 1 (t0..t0+600, both synced): Ayush 1.0M cost, pool drops 5% (calib = 5%/1M)
+            me.record_local_turns([{
+                "conv_id": "a1", "step_index": 1, "ts": t0 + 300, "group": "gemini",
+                "model": "gemini-4-neon-high", "tier": "Gemini Neon",
+                "input_tokens": 1000, "cache_tokens": 0, "output_tokens": 0, "weighted_cost": 1_000_000.0,
+            }])
+            me.record_quota_snapshot(t0 + 600, {"gemini-5h": {"group": "gemini", "window": "5h", "remaining_fraction": 0.95, "reset_time": rtime, "reset_ts": rts}}, "me")
+            me.upsert_device(gf.get_cfg("device_id"), "GF", "#38e8ff", is_local=False, last_seen=t0 + 600, last_active=0.0)
+
+            # Interval 2 (t0+600..t0+1200, GF stale since t0+600): Ayush 1.0M cost, pool drops 12%
+            me.record_local_turns([{
+                "conv_id": "a1", "step_index": 2, "ts": t0 + 900, "group": "gemini",
+                "model": "gemini-4-neon-high", "tier": "Gemini Neon",
+                "input_tokens": 1000, "cache_tokens": 0, "output_tokens": 0, "weighted_cost": 1_000_000.0,
+            }])
+            me.record_quota_snapshot(t0 + 1200, {"gemini-5h": {"group": "gemini", "window": "5h", "remaining_fraction": 0.83, "reset_time": rtime, "reset_ts": rts}}, "me")
+
+            before = me.compute_window_attribution("gemini-5h", rtime)
+            ayush_b = next(m for m in before["members"] if m["name"] == "Ayush")
+            self.assertAlmostEqual(before["used_pct"], 17.0, places=1)
+            self.assertAlmostEqual(ayush_b["used_pct"], 10.0, places=1)
+            self.assertAlmostEqual(before["unattributed_pct"], 7.0, places=1)
+            self.assertEqual(len(before["stale_peers"]), 1)
+            self.assertEqual(before["stale_peers"][0]["name"], "GF")
+
+            # Now GF syncs her 1.4M cost bucket at t0+1200
+            gf.record_local_turns([{
+                "conv_id": "g1", "step_index": 1, "ts": t0 + 900, "group": "gemini",
+                "model": "gemini-4-neon-high", "tier": "Gemini Neon",
+                "input_tokens": 1000, "cache_tokens": 0, "output_tokens": 0, "weighted_cost": 1_400_000.0,
+            }])
+            gf_payload = gf.build_sync_payload(lookback_days=30)
+            gf_payload["sent_at"] = t0 + 1200
+            me.merge_remote_payload(gf_payload)
+
+            after = me.compute_window_attribution("gemini-5h", rtime)
+            ayush_a = next(m for m in after["members"] if m["name"] == "Ayush")
+            gf_a = next(m for m in after["members"] if m["name"] == "GF")
+            self.assertEqual(after["stale_peers"], [])
+            self.assertAlmostEqual(after["unattributed_pct"], 0.0, places=1)
+            self.assertAlmostEqual(ayush_a["used_pct"], 10.0, places=1)
+            self.assertAlmostEqual(gf_a["used_pct"], 7.0, places=1)
 
             me.close()
             gf.close()

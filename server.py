@@ -14,8 +14,14 @@ from typing import Any
 from urllib.parse import parse_qs, urlparse
 
 from attribution import QuotaStore
-from collector import discover_brain_dirs, fetch_agy_quota, find_agy_binary, scan_local_transcripts
-from crypto_sync import RoomSyncClient, generate_room_code
+from collector import (
+    backfill_conv_stats,
+    discover_brain_dirs,
+    fetch_agy_quota,
+    find_agy_binary,
+    scan_local_transcripts_with_diagnostics,
+)
+from crypto_sync import INLINE_SAFE_BYTES, RoomSyncClient, generate_room_code
 from notifier import send_windows_toast
 from pdf_report import REPORT_NAME_RE, generate_daily_pdf, list_saved_reports, reports_dir
 from updater import check_github_update, download_and_apply_update, is_newer
@@ -76,6 +82,8 @@ class SyncEngine:
         self._last_update_check = 0.0
         self._last_pdf_gen = 0.0
         self._last_report_date = ""
+        self._last_full_push = 0.0
+        self._seen_relay_ids: set[str] = set()
         self._dirty_push = True
         self._on_shutdown = None
         self._cancelled_version = ""
@@ -208,7 +216,17 @@ class SyncEngine:
             return dict(self.update_status)
 
     def _loop(self) -> None:
-        self.sync_now(force_push=True)
+        try:
+            with self.lock:
+                needs_bf = self.store.get_cfg("conv_stats_backfilled") != "1"
+            if needs_bf:
+                deltas = backfill_conv_stats()
+                with self.lock:
+                    self.store.record_conv_deltas(deltas, replace=True)
+                    self.store.set_cfg("conv_stats_backfilled", "1")
+        except Exception:
+            pass
+        self.sync_now(force_push=True, full_backfill=True)
         self._maybe_auto_pdf(force=True)
         # Check GitHub releases once shortly after startup
         threading.Thread(target=self._check_update, daemon=True).start()
@@ -247,13 +265,16 @@ class SyncEngine:
     def _scan_transcripts(self) -> int:
         with self.lock:
             offsets = self.store.load_file_offsets()
-        new_turns, updated_offsets = scan_local_transcripts(offsets)
+        new_turns, conv_deltas, updated_offsets = scan_local_transcripts_with_diagnostics(offsets)
         with self.lock:
             self.store.save_file_offsets(updated_offsets)
             inserted = self.store.record_local_turns(new_turns)
+            self.store.record_conv_deltas(conv_deltas)
             self._last_scan = time.time()
             if inserted > 0:
                 self._dirty_push = True
+        if inserted > 0:
+            self._evaluate_alerts_and_pauses()
         return inserted
 
     def _poll_agy(self) -> bool:
@@ -326,10 +347,22 @@ class SyncEngine:
                     if self.store.record_alert_once(akey, "paused", title, body) and alert_enabled:
                         toasts.append((title, body))
 
+            # Proactive local burn-diagnostic alerts (zero chat text)
+            diag = self.store.get_burn_diagnostics(24)
+            bucket_15m = int(time.time() // 900)
+            for w in diag.get("warnings") or []:
+                wcode = str(w.get("code") or "diag")
+                wcid = str(w.get("conv_id") or "")
+                akey = f"diag:{wcode}:{wcid or bucket_15m}"
+                title = str(w.get("title") or "QuotaSync Burn Alert")
+                body = f"{w.get('detail', '')} {w.get('recommendation', '')}".strip()
+                if self.store.record_alert_once(akey, wcode, title, body) and alert_enabled:
+                    toasts.append((title, body))
+
         for t, b in toasts:
             send_windows_toast(t, b)
 
-    def _room_sync(self, force_push: bool = False) -> None:
+    def _room_sync(self, force_push: bool = False, full_backfill: bool = False) -> None:
         settings = self.store.get_settings()
         room = settings["room_code"]
         relay = settings["relay_url"]
@@ -338,25 +371,46 @@ class SyncEngine:
         err = ""
 
         if force_push or self._dirty_push:
+            need_full = full_backfill or (self._last_full_push == 0.0) or (now - self._last_full_push >= 7200.0)
             with self.lock:
-                payload = self.store.build_sync_payload()
+                if need_full:
+                    payload = self.store.build_sync_payload(lookback_days=8)
+                else:
+                    payload = self.store.build_compact_sync_payload(room, lookback_days=2, max_bytes=INLINE_SAFE_BYTES)
             try:
                 client.push_state(room, payload)
                 with self.lock:
                     self.sync_status["last_push"] = time.time()
+                    if need_full:
+                        self._last_full_push = time.time()
                     self._dirty_push = False
             except Exception as exc:
                 err = f"Push: {str(exc)[:140]}"
 
         peer_newer = False
+        new_peer_joined = False
         try:
-            msgs = client.pull_messages(room, since="all")
             with self.lock:
+                known_devs = {
+                    r["device_id"]
+                    for r in self.store.conn.execute("SELECT device_id FROM devices").fetchall()
+                }
+                seen_snapshot = set(self._seen_relay_ids)
+            msgs = client.pull_messages(room, since="all", seen_ids=seen_snapshot)
+            with self.lock:
+                self._seen_relay_ids.update(seen_snapshot)
+                local_dev = self.store.get_cfg("device_id")
                 for m in msgs:
                     if isinstance(m, dict) and m.get("app_version") and is_newer(str(m.get("app_version")), APP_VERSION):
                         peer_newer = True
-                    self.store.merge_remote_payload(m)
-                self.sync_status["messages_seen"] = len(msgs)
+                    m_dev = str(m.get("device_id") or "") if isinstance(m, dict) else ""
+                    if self.store.merge_remote_payload(m) and m_dev and m_dev != local_dev and m_dev not in known_devs:
+                        known_devs.add(m_dev)
+                        new_peer_joined = True
+                if new_peer_joined:
+                    self._dirty_push = True
+                    self._last_full_push = 0.0
+                self.sync_status["messages_seen"] = max(len(self._seen_relay_ids), len(msgs))
         except Exception as exc:
             err = (err + " | " if err else "") + f"Pull: {str(exc)[:140]}"
 
@@ -370,12 +424,12 @@ class SyncEngine:
             threading.Thread(target=self._check_update, daemon=True).start()
         self._evaluate_alerts_and_pauses()
 
-    def sync_now(self, force_push: bool = True) -> dict[str, Any]:
+    def sync_now(self, force_push: bool = True, full_backfill: bool = False) -> dict[str, Any]:
         with self.lock:
             self.sync_status["state"] = "syncing"
         self._scan_transcripts()
         self._poll_agy()
-        self._room_sync(force_push=force_push)
+        self._room_sync(force_push=force_push, full_backfill=full_backfill)
         return self.get_state()
 
     def get_state(self) -> dict[str, Any]:
@@ -529,12 +583,17 @@ def make_server(engine: SyncEngine, port: int = 0, on_shutdown=None) -> Threadin
                     return
                 engine.note_client_activity()
                 if path == "/api/sync":
-                    self._send_json(engine.sync_now(force_push=True))
+                    self._send_json(engine.sync_now(force_push=True, full_backfill=True))
                     return
                 if path == "/api/settings":
                     body = self._read_json()
                     with engine.lock:
+                        prev_room = engine.store.get_cfg("room_code")
                         engine.store.update_settings(body)
+                        new_room = engine.store.get_cfg("room_code")
+                        if new_room != prev_room:
+                            engine._seen_relay_ids.clear()
+                            engine._last_full_push = 0.0
                         engine._dirty_push = True
                     if "auto_update" in body:
                         if bool(body["auto_update"]):
@@ -543,15 +602,25 @@ def make_server(engine: SyncEngine, port: int = 0, on_shutdown=None) -> Threadin
                         else:
                             with engine.lock:
                                 engine.update_status["auto_update_at"] = 0.0
-                    threading.Thread(target=engine.sync_now, kwargs={"force_push": True}, daemon=True).start()
+                    threading.Thread(
+                        target=engine.sync_now,
+                        kwargs={"force_push": True, "full_backfill": (new_room != prev_room)},
+                        daemon=True,
+                    ).start()
                     self._send_json(engine.get_state())
                     return
                 if path == "/api/new-room":
                     new_code = generate_room_code()
                     with engine.lock:
                         engine.store.set_cfg("room_code", new_code)
+                        engine._seen_relay_ids.clear()
+                        engine._last_full_push = 0.0
                         engine._dirty_push = True
-                    threading.Thread(target=engine.sync_now, kwargs={"force_push": True}, daemon=True).start()
+                    threading.Thread(
+                        target=engine.sync_now,
+                        kwargs={"force_push": True, "full_backfill": True},
+                        daemon=True,
+                    ).start()
                     self._send_json(engine.get_state())
                     return
                 if path == "/api/install-agy":

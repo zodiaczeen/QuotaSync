@@ -1,4 +1,5 @@
-"""Single source of truth for QuotaSync version and GitHub Releases repository."""
+﻿"""Single source of truth for QuotaSync version and GitHub Releases repository."""
 
-APP_VERSION = "1.3.0"
+APP_VERSION = "1.4.0"
 GITHUB_REPO = "zodiaczeen/QuotaSync"
+

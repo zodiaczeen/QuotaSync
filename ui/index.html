@@ -151,6 +151,13 @@
   .m-stat strong { font-size: 12.5px; color: #eef5ff; }
   .m-models { margin-top: 8px; display: flex; gap: 5px; flex-wrap: wrap; }
   .tag { font-size: 10.5px; padding: 2px 7px; border-radius: 6px; background: rgba(168, 130, 255, 0.14); color: #d8c8ff; border: 1px solid rgba(168,130,255,0.22); }
+  .flag-pill { display: inline-block; font-size: 10px; font-weight: 700; padding: 2px 6px; border-radius: 5px; margin: 1px 2px 1px 0; border: 1px solid rgba(255,255,255,0.14); background: rgba(255,255,255,0.06); color: #dbeafe; }
+  .flag-pill.crit { background: rgba(255, 107, 107, 0.18); border-color: rgba(255, 107, 107, 0.45); color: #ffb3b3; }
+  .flag-pill.warn { background: rgba(255, 170, 66, 0.16); border-color: rgba(255, 170, 66, 0.4); color: #ffd9a8; }
+  .diag-warn { padding: 9px 12px; border-radius: 10px; margin-bottom: 8px; font-size: 12px; border: 1px solid rgba(255,170,66,0.35); background: rgba(255,170,66,0.09); color: #ffe3bc; }
+  .diag-warn.crit { border-color: rgba(255,107,107,0.45); background: rgba(255,107,107,0.12); color: #ffd4d4; }
+  .diag-warn strong { color: #fff; }
+  .diag-warn small { display: block; color: var(--muted); margin-top: 2px; font-size: 11px; }
 
   /* Chart */
   .chart-wrap { width: 100%; overflow: hidden; }
@@ -250,6 +257,25 @@
       </div>
       <div class="chart-wrap" id="timeline-chart"></div>
     </div>
+
+    <div class="card section" id="card-diagnostics">
+      <div class="section-bar">
+        <div>
+          <h2>Burn Diagnostics &amp; Heavy Chats (24h)</h2>
+          <span class="card-sub">Spots bloated contexts, tool loops, retries &amp; cache misses using numeric stats only.</span>
+        </div>
+        <div class="inline" id="diag-rate-pills" style="flex-wrap:wrap"></div>
+      </div>
+      <div id="diag-warnings"></div>
+      <div style="overflow-x:auto">
+        <table>
+          <thead><tr><th>Chat</th><th>Model</th><th>User / Model</th><th>Peak Context</th><th>Cache Hit</th><th>Errors</th><th>Share</th><th>Flags</th></tr></thead>
+          <tbody id="diag-hotspots-body"></tbody>
+        </table>
+      </div>
+      <div class="bar-legend" id="diag-models" style="margin-top:10px"></div>
+      <div class="note" style="margin-top:6px">Tip: Run <code>/compact</code> or start a fresh chat whenever context exceeds 150K tokens.</div>
+    </div>
   </section>
 
   <!-- HISTORY TAB -->
@@ -275,7 +301,7 @@
       </div>
       <div style="overflow-x:auto">
         <table id="history-table">
-          <thead><tr><th>Window</th><th>Reset Time</th><th>Total Used</th><th>Breakdown</th><th>Unattributed</th><th>Turns</th></tr></thead>
+          <thead><tr><th>Window</th><th>Window (Local Time)</th><th>Total Used</th><th>Breakdown</th><th>Unattributed</th><th>Turns</th></tr></thead>
           <tbody id="history-body"></tbody>
         </table>
       </div>
@@ -310,6 +336,7 @@
           <label for="inp-room">Secret Shared Room Code (E2E Encrypted)</label>
           <div class="inline">
             <input class="input mono" id="inp-room" placeholder="AGY-XXXX-XXXX-XXXX">
+            <button type="button" class="btn" id="btn-paste-join">Paste &amp; Join</button>
             <button type="button" class="btn btn-ghost" id="btn-copy-room">Copy</button>
           </div>
           <div class="note">Give this exact Room Code + <strong>QuotaSync.exe</strong> to your girlfriend. Both PCs encrypt everything with this code before syncing over HTTPS.</div>
@@ -430,21 +457,41 @@ function toast(msg) {
   toast._t = setTimeout(() => el.classList.remove("show"), 2200);
 }
 
+function memberDisplayColor(m, allMembers) {
+  const raw = String(m?.color || "#38e8ff");
+  if (m?.is_local) return raw;
+  const local = (allMembers || []).find(x => x.is_local);
+  const localColor = String(local?.color || "").toLowerCase();
+  if (!localColor || raw.toLowerCase() !== localColor) return raw;
+  const fallbacks = ["#ff6ec7", "#a882ff", "#3de88f", "#ffaa42"];
+  return fallbacks.find(c => c.toLowerCase() !== localColor) || "#ff6ec7";
+}
+
+function unattrLabel(win) {
+  const stale = win?.stale_peers || [];
+  if (stale.length === 1) return `Est. Pending Sync (${stale[0].name})`;
+  if (stale.length > 1) return "Est. Pending Sync (Partner)";
+  return "Other / Unsynced";
+}
+
 function renderSplitBar(win) {
   if (!win || !win.available) {
     return `<div class="split-bar"></div><div class="bar-legend"><span class="note">Waiting for first quota check...</span></div>`;
   }
   const segs = [];
   const legend = [];
-  for (const m of (win.members || [])) {
+  const mems = win.members || [];
+  for (const m of mems) {
+    const col = memberDisplayColor(m, mems);
     if (m.used_pct > 0.05) {
-      segs.push(`<div class="seg" style="width:${Math.min(100, m.used_pct)}%;background:${esc(m.color)}" title="${esc(m.name)}: ${m.used_pct.toFixed(1)}%"></div>`);
+      segs.push(`<div class="seg" style="width:${Math.min(100, m.used_pct)}%;background:${esc(col)}" title="${esc(m.name)}: ${m.used_pct.toFixed(1)}%"></div>`);
     }
-    legend.push(`<span class="leg-item"><span class="leg-dot" style="background:${esc(m.color)}"></span>${esc(m.name)}: <strong>${m.used_pct.toFixed(1)}%</strong></span>`);
+    legend.push(`<span class="leg-item"><span class="leg-dot" style="background:${esc(col)}"></span>${esc(m.name)}: <strong>${m.used_pct.toFixed(1)}%</strong></span>`);
   }
   if (win.unattributed_pct > 0.05) {
-    segs.push(`<div class="seg seg-unattr" style="width:${Math.min(100, win.unattributed_pct)}%" title="Unsynced / Other: ${win.unattributed_pct.toFixed(1)}%"></div>`);
-    legend.push(`<span class="leg-item"><span class="leg-dot" style="background:rgba(148,163,184,0.65)"></span>Other / Unsynced: <strong>${win.unattributed_pct.toFixed(1)}%</strong></span>`);
+    const uLbl = unattrLabel(win);
+    segs.push(`<div class="seg seg-unattr" style="width:${Math.min(100, win.unattributed_pct)}%" title="${esc(uLbl)}: ${win.unattributed_pct.toFixed(1)}%"></div>`);
+    legend.push(`<span class="leg-item"><span class="leg-dot" style="background:rgba(148,163,184,0.65)"></span>${esc(uLbl)}: <strong>${win.unattributed_pct.toFixed(1)}%</strong></span>`);
   }
   return `<div class="split-bar">${segs.join("")}</div><div class="bar-legend">${legend.join("")}</div>`;
 }
@@ -483,7 +530,9 @@ function renderMembers() {
     return;
   }
   const activePauses = STATE?.active_pauses || [];
-  const cards = (win.members || []).map(m => {
+  const mems = win.members || [];
+  const cards = mems.map(m => {
+    const col = memberDisplayColor(m, mems);
     const models = (m.top_models || []).map(t => `<span class="tag">${esc(t)}</span>`).join("");
     const pauseRec = activePauses.find(p => p.target_device_id === m.device_id && p.bucket_id === ACTIVE_WIN);
     const pauseBadge = pauseRec ? `<span class="m-badge" style="background:rgba(255,107,107,0.22);color:#ffb3b3;border:1px solid rgba(255,107,107,0.45)">PAUSED</span>` : "";
@@ -492,17 +541,17 @@ function renderMembers() {
       : "";
     return `
       <div class="m-card">
-        <div class="m-accent" style="background:${esc(m.color)}"></div>
+        <div class="m-accent" style="background:${esc(col)}"></div>
         <div class="m-top">
           <div class="m-name">
-            <span class="leg-dot" style="background:${esc(m.color)};box-shadow:0 0 8px ${esc(m.color)}"></span>
+            <span class="leg-dot" style="background:${esc(col)};box-shadow:0 0 8px ${esc(col)}"></span>
             ${esc(m.name)}
             ${m.is_local ? `<span class="m-badge">This PC</span>` : `<span class="m-badge">Partner</span>`}
             ${pauseBadge}
           </div>
           <span class="card-sub">${m.last_active ? "Active " + fmtAgo(m.last_active) : "No turns yet"}</span>
         </div>
-        <div class="m-pct" style="color:${esc(m.color)}">${m.used_pct.toFixed(1)}%<small>of quota (${m.share_pct.toFixed(0)}% of used)</small></div>
+        <div class="m-pct" style="color:${esc(col)}">${m.used_pct.toFixed(1)}%<small>of quota (${m.share_pct.toFixed(0)}% of used)</small></div>
         <div class="m-stats">
           <div class="m-stat"><small>Turns</small><strong>${m.turns}</strong></div>
           <div class="m-stat"><small>In / Cache</small><strong>${fmtTok(m.input_tokens)} / ${fmtTok(m.cache_tokens)}</strong></div>
@@ -513,16 +562,21 @@ function renderMembers() {
       </div>
     `;
   });
-  if (win.unattributed_pct > 0.1) {
+  const stalePeers = win.stale_peers || [];
+  if (win.unattributed_pct > 0.1 || stalePeers.length > 0) {
+    const uLbl = unattrLabel(win);
+    const noteText = stalePeers.length > 0
+      ? `${stalePeers.map(p => `${esc(p.name)} last synced ${fmtAgo(p.last_seen)}`).join(", ")} — provisional calibrated estimate; exact split updates automatically when synced.`
+      : "Usage that happened before your partner's PC synced or on another device without QuotaSync.";
     cards.push(`
       <div class="m-card">
         <div class="m-accent" style="background:rgba(148,163,184,0.65)"></div>
         <div class="m-top">
-          <div class="m-name"><span class="leg-dot" style="background:rgba(148,163,184,0.75)"></span>Unsynced / Other</div>
-          <span class="m-badge">Reconciles on sync</span>
+          <div class="m-name"><span class="leg-dot" style="background:rgba(148,163,184,0.75)"></span>${esc(uLbl)}</div>
+          <span class="m-badge">${stalePeers.length > 0 ? "Pending sync" : "Reconciles on sync"}</span>
         </div>
         <div class="m-pct" style="color:#cbd5e1">${win.unattributed_pct.toFixed(1)}%<small>of quota</small></div>
-        <div class="note" style="margin-top:8px">Usage that happened before your partner's PC synced or on another device without QuotaSync.</div>
+        <div class="note" style="margin-top:8px">${noteText}</div>
       </div>
     `);
   }
@@ -574,9 +628,10 @@ function renderTimeline() {
     for (const m of members) {
       const val = m.values[i] || 0;
       if (val <= 0) continue;
+      const col = memberDisplayColor(m, members);
       const h = Math.max(2, (val / maxV) * chartH);
       yCursor -= h;
-      bars += `<rect x="${x.toFixed(1)}" y="${yCursor.toFixed(1)}" width="${bw.toFixed(1)}" height="${h.toFixed(1)}" rx="2.5" fill="${esc(m.color)}"><title>${esc(m.name)} @ ${fmtLocalTime(tl.slots[i])}: ${Math.round(val).toLocaleString()} weighted units</title></rect>`;
+      bars += `<rect x="${x.toFixed(1)}" y="${yCursor.toFixed(1)}" width="${bw.toFixed(1)}" height="${h.toFixed(1)}" rx="2.5" fill="${esc(col)}"><title>${esc(m.name)} @ ${fmtLocalTime(tl.slots[i])}: ${Math.round(val).toLocaleString()} weighted units</title></rect>`;
     }
     const stride = n > 20 ? 4 : 3;
     if (i % stride === 0 || i === n - 1) {
@@ -587,7 +642,7 @@ function renderTimeline() {
       labels += `<text x="${(x + bw / 2).toFixed(1)}" y="${H - 6}" text-anchor="middle" fill="#8ea4c4" font-size="10">${esc(lbl)}</text>`;
     }
   }
-  const legend = members.map(m => `<span class="leg-item"><span class="leg-dot" style="background:${esc(m.color)}"></span>${esc(m.name)}</span>`).join("");
+  const legend = members.map(m => `<span class="leg-item"><span class="leg-dot" style="background:${esc(memberDisplayColor(m, members))}"></span>${esc(m.name)}</span>`).join("");
   wrap.innerHTML = `
     <svg class="chart" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none">
       <line x1="${padL}" y1="${padT + chartH}" x2="${W - padR}" y2="${padT + chartH}" stroke="rgba(255,255,255,0.12)" stroke-width="1"/>
@@ -631,15 +686,22 @@ function renderHistory() {
     "3p-weekly": "Partner Weekly",
   };
   tbody.innerHTML = rows.map(w => {
-    const parts = (w.members || []).map(m => `<span style="color:${esc(m.color)};font-weight:700">${esc(m.name)} ${m.used_pct.toFixed(1)}%</span>`).join(" &middot; ");
-    const totTurns = (w.members || []).reduce((a, m) => a + (m.turns || 0), 0);
+    const mems = w.members || [];
+    const parts = mems.map(m => `<span style="color:${esc(memberDisplayColor(m, mems))};font-weight:700">${esc(m.name)} ${m.used_pct.toFixed(1)}%</span>`).join(" &middot; ");
+    const totTurns = mems.reduce((a, m) => a + (m.turns || 0), 0);
+    const winRange = w.window_start && w.reset_ts
+      ? `${fmtLocalTime(w.window_start)} &rarr; ${fmtLocalTime(w.reset_ts)}`
+      : `Resets ${fmtLocalTime(w.reset_ts)}`;
+    const unattrCell = w.unattributed_pct > 0.05 && (w.stale_peers || []).length
+      ? `${w.unattributed_pct.toFixed(1)}% <span class="note">(est. pending)</span>`
+      : `${w.unattributed_pct.toFixed(1)}%`;
     return `
       <tr>
         <td><strong>${esc(labelMap[w.bucket_id] || w.bucket_id)}</strong></td>
-        <td>${fmtLocalTime(w.reset_ts)}</td>
+        <td>${winRange}</td>
         <td><strong>${w.used_pct.toFixed(1)}%</strong></td>
         <td>${parts || "—"}</td>
-        <td>${w.unattributed_pct.toFixed(1)}%</td>
+        <td>${unattrCell}</td>
         <td>${totTurns}</td>
       </tr>
     `;
@@ -741,7 +803,7 @@ function renderAll(st) {
   if (devs.length < 2) {
     banner.hidden = false;
     banner.className = "banner";
-    banner.innerHTML = `<span><strong>Only 1 PC paired yet.</strong> Send <code>QuotaSync.exe</code> + Room Code <strong>${esc(st.settings?.room_code)}</strong> to your girlfriend so both PCs split every quota automatically!</span><button type="button" class="btn btn-ghost" onclick="copyRoom()">Copy Code</button>`;
+    banner.innerHTML = `<span><strong>Only 1 PC paired yet.</strong> Send <code>QuotaSync.exe</code> + Room Code <strong>${esc(st.settings?.room_code)}</strong> to your girlfriend, or join hers!</span><div class="inline"><button type="button" class="btn" id="btn-banner-join" onclick="openPairAndFocusRoom()">Join Partner's Code</button><button type="button" class="btn btn-ghost" onclick="copyRoom()">Copy Code</button></div>`;
   } else if (sync.last_error) {
     banner.hidden = false;
     banner.className = "banner";
@@ -754,6 +816,7 @@ function renderAll(st) {
   renderPoolCard($("#card-3p"), "Partner Models", "Claude & GPT via Google", "#a882ff", st.windows["3p-5h"], st.windows["3p-weekly"]);
   renderMembers();
   renderTimeline();
+  renderDiagnostics();
   renderHistory();
   renderSettingsOnce(st.settings || {});
 
@@ -803,6 +866,94 @@ async function fetchState() {
   }
 }
 
+function renderDiagnostics() {
+  const diag = STATE?.diagnostics;
+  const pillsEl = $("#diag-rate-pills");
+  const warnEl = $("#diag-warnings");
+  const bodyEl = $("#diag-hotspots-body");
+  const modEl = $("#diag-models");
+  if (!diag || !pillsEl || !bodyEl) return;
+
+  const br = diag.burn_rates || {};
+  const g5 = br["gemini-5h"] || {};
+  const gw = br["gemini-weekly"] || {};
+  const pills = [];
+  if (g5.available) {
+    const eta = g5.est_hours_left != null ? ` (~${g5.est_hours_left}h left)` : "";
+    pills.push(`<span class="pill">5h: <strong>${g5.pct_per_hour.toFixed(1)}%/hr</strong>${esc(eta)}</span>`);
+  }
+  if (gw.available) {
+    pills.push(`<span class="pill">Weekly: <strong>${gw.pct_per_hour.toFixed(2)}%/hr</strong></span>`);
+    if (gw.pct_per_1m_cost != null) {
+      pills.push(`<span class="pill">Calib: <strong>${gw.pct_per_1m_cost}%/1M</strong></span>`);
+    }
+  }
+  pillsEl.innerHTML = pills.join("");
+
+  const warns = diag.warnings || [];
+  warnEl.innerHTML = warns.slice(0, 4).map(w => `
+    <div class="diag-warn ${w.severity === "critical" ? "crit" : ""}">
+      <strong>${esc(w.title)}</strong> &mdash; ${esc(w.detail)}
+      <small>${esc(w.recommendation)}</small>
+    </div>
+  `).join("");
+
+  const flagLabels = {
+    critical_ctx: ["CRITICAL >250K", "crit"],
+    high_ctx: ["HIGH CTX", "warn"],
+    tool_loop: ["TOOL LOOP", "crit"],
+    error_churn: ["ERR CHURN", "warn"],
+    cache_miss: ["LOW CACHE", "warn"],
+    heavy_model: ["HEAVY MODEL", "warn"],
+  };
+  const hotspots = diag.hotspots || [];
+  if (!hotspots.length) {
+    bodyEl.innerHTML = `<tr><td colspan="8" class="note">No local conversations recorded in the last 24 hours.</td></tr>`;
+  } else {
+    bodyEl.innerHTML = hotspots.map(h => {
+      const ratio = h.turn_ratio != null ? `${h.turn_ratio.toFixed(1)}x` : "—";
+      const flags = (h.flags || []).map(f => {
+        const meta = flagLabels[f] || [f.toUpperCase(), "warn"];
+        return `<span class="flag-pill ${meta[1]}">${esc(meta[0])}</span>`;
+      }).join("") || `<span class="flag-pill">OK</span>`;
+      return `
+        <tr>
+          <td><code style="color:var(--cyan)">${esc(h.short_id)}</code></td>
+          <td>${esc(h.top_model || "—")}</td>
+          <td>${h.user_msgs} / ${h.turns} <span class="note">(${ratio})</span></td>
+          <td><strong>${fmtTok(h.peak_ctx)}</strong></td>
+          <td>${h.cache_hit_pct.toFixed(0)}%</td>
+          <td>${h.error_steps}</td>
+          <td><strong>${h.share_pct.toFixed(0)}%</strong></td>
+          <td>${flags}</td>
+        </tr>
+      `;
+    }).join("");
+  }
+
+  const mbs = diag.model_breakdown || [];
+  modEl.innerHTML = mbs.slice(0, 6).map(m => `<span class="tag">${esc(m.model)}: <strong>${m.share_pct.toFixed(0)}%</strong> (${m.turns}t)</span>`).join("");
+}
+
+function switchTab(tabName) {
+  document.querySelectorAll(".nav-btn").forEach(b => b.classList.toggle("active", b.dataset.tab === tabName));
+  $("#tab-dashboard").hidden = tabName !== "dashboard";
+  $("#tab-history").hidden = tabName !== "history";
+  $("#tab-pair").hidden = tabName !== "pair";
+}
+
+function openPairAndFocusRoom() {
+  switchTab("pair");
+  const inp = $("#inp-room");
+  if (inp) {
+    setTimeout(() => {
+      inp.scrollIntoView({ behavior: "smooth", block: "center" });
+      inp.focus();
+      inp.select();
+    }, 30);
+  }
+}
+
 async function copyRoom() {
   const code = STATE?.settings?.room_code || "";
   if (!code) return;
@@ -815,13 +966,7 @@ async function copyRoom() {
 }
 
 document.querySelectorAll(".nav-btn").forEach(btn => {
-  btn.addEventListener("click", () => {
-    document.querySelectorAll(".nav-btn").forEach(b => b.classList.toggle("active", b === btn));
-    const t = btn.dataset.tab;
-    $("#tab-dashboard").hidden = t !== "dashboard";
-    $("#tab-history").hidden = t !== "history";
-    $("#tab-pair").hidden = t !== "pair";
-  });
+  btn.addEventListener("click", () => switchTab(btn.dataset.tab));
 });
 
 $("#win-tabs").addEventListener("click", e => {
@@ -849,6 +994,35 @@ $("#color-swatches").addEventListener("click", e => {
 
 $("#copy-room-chip").addEventListener("click", copyRoom);
 $("#btn-copy-room").addEventListener("click", copyRoom);
+$("#btn-paste-join").addEventListener("click", async () => {
+  const inp = $("#inp-room");
+  try {
+    const raw = (await navigator.clipboard.readText() || "").trim();
+    if (raw.length < 8) {
+      if (inp) { inp.focus(); inp.select(); }
+      toast("Clipboard empty or blocked — paste code with Ctrl+V and click Save & Sync");
+      return;
+    }
+    if (inp) inp.value = raw;
+    const r = await fetch("/api/settings", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ room_code: raw }),
+    });
+    if (r.ok) {
+      const st = await r.json();
+      if (inp) inp.value = st.settings.room_code;
+      renderAll(st);
+      switchTab("dashboard");
+      toast("Joined room " + st.settings.room_code + " & syncing!");
+    } else {
+      toast("Could not join room — check the code and try Save & Sync");
+    }
+  } catch {
+    if (inp) { inp.focus(); inp.select(); }
+    toast("Clipboard empty or blocked — paste code with Ctrl+V and click Save & Sync");
+  }
+});
 
 $("#btn-sync-now").addEventListener("click", async () => {
   const btn = $("#btn-sync-now");

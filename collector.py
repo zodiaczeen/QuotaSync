@@ -194,20 +194,22 @@ def discover_brain_dirs(brain_dir: Path | None = None) -> list[tuple[str, Path]]
     return found
 
 
-def scan_local_transcripts(
+def scan_local_transcripts_with_diagnostics(
     file_offsets: dict[str, tuple[int, float]],
     brain_dir: Path | None = None,
-) -> tuple[list[dict[str, Any]], dict[str, tuple[int, float]]]:
+) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]], dict[str, tuple[int, float]]]:
     """Incrementally scan ALL Antigravity transcript.jsonl files across App, VS Code, IDE & CLI.
 
-    Returns (new_turns, updated_offsets). Only numeric token/model metadata is extracted.
+    Returns (new_turns, conv_deltas, updated_offsets).
+    Strictly privacy-preserving: only numeric token/model/error/user-msg counts are extracted.
     """
     roots = discover_brain_dirs(brain_dir)
     if not roots:
-        return [], dict(file_offsets)
+        return [], {}, dict(file_offsets)
 
     updated = dict(file_offsets)
     new_turns: list[dict[str, Any]] = []
+    conv_deltas: dict[str, dict[str, Any]] = {}
     seen_keys: set[tuple[str, int]] = set()
 
     for surface_label, root in roots:
@@ -247,16 +249,36 @@ def scan_local_transcripts(
             for raw_line in valid_bytes.splitlines():
                 if not raw_line:
                     continue
-                if b'"MODEL"' not in raw_line or b'"input_tokens"' not in raw_line:
+                is_model_tok = b'"MODEL"' in raw_line and b'"input_tokens"' in raw_line
+                is_user = b'"USER_EXPLICIT"' in raw_line
+                is_err_cand = (
+                    b'"error"' in raw_line
+                    or b'"error_code"' in raw_line
+                    or b'"exit_code"' in raw_line
+                )
+                if not (is_model_tok or is_user or is_err_cand):
                     continue
                 try:
                     rec = json.loads(raw_line.decode("utf-8", errors="ignore"))
                 except Exception:
                     continue
-                if rec.get("source") != "MODEL":
-                    continue
                 ts = parse_iso_utc(rec.get("created_at"))
-                if ts is None:
+                src = rec.get("source")
+
+                if src == "USER_EXPLICIT":
+                    d = conv_deltas.setdefault(conv_id, {"user_msgs": 0, "error_steps": 0, "last_ts": 0.0})
+                    d["user_msgs"] += 1
+                    if ts is not None and ts > d["last_ts"]:
+                        d["last_ts"] = ts
+
+                exit_code = rec.get("exit_code")
+                if rec.get("error") or rec.get("error_code") or (exit_code not in (None, 0)):
+                    d = conv_deltas.setdefault(conv_id, {"user_msgs": 0, "error_steps": 0, "last_ts": 0.0})
+                    d["error_steps"] += 1
+                    if ts is not None and ts > d["last_ts"]:
+                        d["last_ts"] = ts
+
+                if not is_model_tok or src != "MODEL" or ts is None:
                     continue
                 step_idx = int(rec.get("step_index") or 0)
                 dedup_key = (conv_id, step_idx)
@@ -286,4 +308,22 @@ def scan_local_transcripts(
                     "weighted_cost": cost,
                 })
 
+    return new_turns, conv_deltas, updated
+
+
+def scan_local_transcripts(
+    file_offsets: dict[str, tuple[int, float]],
+    brain_dir: Path | None = None,
+) -> tuple[list[dict[str, Any]], dict[str, tuple[int, float]]]:
+    """Incrementally scan ALL Antigravity transcript.jsonl files across App, VS Code, IDE & CLI.
+
+    Returns (new_turns, updated_offsets). Only numeric token/model metadata is extracted.
+    """
+    new_turns, _, updated = scan_local_transcripts_with_diagnostics(file_offsets, brain_dir=brain_dir)
     return new_turns, updated
+
+
+def backfill_conv_stats(brain_dir: Path | None = None) -> dict[str, dict[str, Any]]:
+    """One-time numeric-only scan of all transcripts to compute user_msgs and error_steps per conv_id."""
+    _, conv_deltas, _ = scan_local_transcripts_with_diagnostics({}, brain_dir=brain_dir)
+    return conv_deltas

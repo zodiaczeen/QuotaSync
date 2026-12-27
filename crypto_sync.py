@@ -15,11 +15,14 @@ import secrets
 import ssl
 import struct
 import urllib.error
+import urllib.parse
 import urllib.request
 import zlib
 from typing import Any
 
 DEFAULT_RELAY_URL = "https://ntfy.sh"
+INLINE_SAFE_BYTES = 3800
+_MAX_ATTACHMENT_BYTES = 512 * 1024
 _PBKDF2_SALT = b"QuotaSync-E2E-v1-salt"
 _PBKDF2_ITERS = 60_000
 _ROOM_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
@@ -122,7 +125,26 @@ class RoomSyncClient:
             except Exception:
                 return {"status": resp.status}
 
-    def pull_messages(self, room_code: str, since: str = "all", timeout: int = 12) -> list[dict[str, Any]]:
+    def _is_same_relay_origin(self, url: str) -> bool:
+        try:
+            target = urllib.parse.urlparse(url)
+            base = urllib.parse.urlparse(self.relay_url)
+        except Exception:
+            return False
+        return (
+            target.scheme.lower() in ("http", "https")
+            and target.scheme.lower() == base.scheme.lower()
+            and target.netloc.lower() == base.netloc.lower()
+            and bool(target.netloc)
+        )
+
+    def pull_messages(
+        self,
+        room_code: str,
+        since: str = "all",
+        timeout: int = 12,
+        seen_ids: set[str] | None = None,
+    ) -> list[dict[str, Any]]:
         topic, _, _ = derive_room_keys(room_code)
         url = f"{self.relay_url}/{topic}/json?poll=1&since={since}"
         req = urllib.request.Request(url, headers={"User-Agent": "QuotaSync/1.0"})
@@ -140,12 +162,33 @@ class RoomSyncClient:
                 continue
             if env.get("event") != "message":
                 continue
-            msg = env.get("message") or ""
-            try:
-                dec = decrypt_payload(msg, room_code)
-                dec["_relay_id"] = env.get("id", "")
-                dec["_relay_time"] = env.get("time", 0)
-                out.append(dec)
-            except Exception:
+            msg_id = str(env.get("id") or "")
+            if seen_ids is not None and msg_id and msg_id in seen_ids:
                 continue
+            msg = str(env.get("message") or "").strip()
+            dec: dict[str, Any] | None = None
+            if msg:
+                try:
+                    dec = decrypt_payload(msg, room_code)
+                except Exception:
+                    dec = None
+            if dec is None:
+                att = env.get("attachment")
+                att_url = att.get("url") if isinstance(att, dict) else None
+                if isinstance(att_url, str) and att_url and self._is_same_relay_origin(att_url):
+                    try:
+                        att_req = urllib.request.Request(att_url, headers={"User-Agent": "QuotaSync/1.0"})
+                        with urllib.request.urlopen(att_req, context=self._ctx, timeout=timeout) as att_resp:
+                            att_text = att_resp.read(_MAX_ATTACHMENT_BYTES).decode("utf-8", errors="replace").strip()
+                        if att_text:
+                            dec = decrypt_payload(att_text, room_code)
+                    except Exception:
+                        dec = None
+            if dec is None:
+                continue
+            dec["_relay_id"] = msg_id
+            dec["_relay_time"] = env.get("time", 0)
+            out.append(dec)
+            if seen_ids is not None and msg_id:
+                seen_ids.add(msg_id)
         return out

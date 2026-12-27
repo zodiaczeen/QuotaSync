@@ -15,7 +15,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from crypto_sync import DEFAULT_RELAY_URL, generate_room_code, normalize_room_code
+from crypto_sync import DEFAULT_RELAY_URL, INLINE_SAFE_BYTES, encrypt_payload, generate_room_code, normalize_room_code
 from version import APP_VERSION, GITHUB_REPO
 
 BUCKET_SECS = 300  # 5-minute aggregation buckets
@@ -135,6 +135,13 @@ class QuotaStore:
                 title TEXT NOT NULL,
                 body TEXT NOT NULL,
                 dismissed INTEGER NOT NULL DEFAULT 0
+            );
+
+            CREATE TABLE IF NOT EXISTS conv_stats (
+                conv_id TEXT PRIMARY KEY,
+                user_msgs INTEGER NOT NULL DEFAULT 0,
+                error_steps INTEGER NOT NULL DEFAULT 0,
+                last_ts REAL NOT NULL DEFAULT 0
             );
             """
         )
@@ -316,6 +323,40 @@ class QuotaStore:
         self.conn.commit()
         return inserted
 
+    def record_conv_deltas(self, conv_deltas: dict[str, dict[str, Any]], replace: bool = False) -> None:
+        if not conv_deltas:
+            return
+        cur = self.conn.cursor()
+        for conv_id, d in conv_deltas.items():
+            um = int(d.get("user_msgs") or 0)
+            es = int(d.get("error_steps") or 0)
+            lts = float(d.get("last_ts") or 0.0)
+            if replace:
+                cur.execute(
+                    """
+                    INSERT INTO conv_stats(conv_id, user_msgs, error_steps, last_ts)
+                    VALUES (?, ?, ?, ?)
+                    ON CONFLICT(conv_id) DO UPDATE SET
+                        user_msgs=MAX(conv_stats.user_msgs, excluded.user_msgs),
+                        error_steps=MAX(conv_stats.error_steps, excluded.error_steps),
+                        last_ts=MAX(conv_stats.last_ts, excluded.last_ts)
+                    """,
+                    (conv_id, um, es, lts),
+                )
+            else:
+                cur.execute(
+                    """
+                    INSERT INTO conv_stats(conv_id, user_msgs, error_steps, last_ts)
+                    VALUES (?, ?, ?, ?)
+                    ON CONFLICT(conv_id) DO UPDATE SET
+                        user_msgs=conv_stats.user_msgs + excluded.user_msgs,
+                        error_steps=conv_stats.error_steps + excluded.error_steps,
+                        last_ts=MAX(conv_stats.last_ts, excluded.last_ts)
+                    """,
+                    (conv_id, um, es, lts),
+                )
+        self.conn.commit()
+
     def _rebuild_local_buckets(self, bucket_starts: set[int]) -> None:
         dev_id = self.get_cfg("device_id")
         for bts in bucket_starts:
@@ -363,14 +404,14 @@ class QuotaStore:
             rem = float(b["remaining_fraction"])
             rtime = str(b.get("reset_time") or "")
             rts = b.get("reset_ts")
-            last = self.conn.execute(
-                "SELECT captured_at, remaining_fraction, reset_time FROM quota_snapshots "
-                "WHERE bucket_id=? ORDER BY captured_at DESC LIMIT 1",
-                (bid,),
+            dup = self.conn.execute(
+                "SELECT 1 FROM quota_snapshots "
+                "WHERE bucket_id=? AND reset_time=? AND ABS(captured_at - ?) < 40.0 AND ABS(remaining_fraction - ?) < 1e-6 "
+                "LIMIT 1",
+                (bid, rtime, captured_at, rem),
             ).fetchone()
-            if last and abs(float(last["captured_at"]) - captured_at) < 40.0:
-                if abs(float(last["remaining_fraction"]) - rem) < 1e-6 and last["reset_time"] == rtime:
-                    continue
+            if dup:
+                continue
             self.conn.execute(
                 """
                 INSERT INTO quota_snapshots
@@ -450,6 +491,27 @@ class QuotaStore:
             "snaps": snaps,
             "pauses": pauses_out,
         }
+
+    def build_compact_sync_payload(
+        self,
+        room_code: str,
+        lookback_days: int = 2,
+        max_bytes: int = INLINE_SAFE_BYTES,
+    ) -> dict[str, Any]:
+        """Build a compact sync payload guaranteed to fit inline under ntfy.sh's 4 KB limit when possible."""
+        payload = self.build_sync_payload(lookback_days=lookback_days)
+        buckets = payload.get("buckets") or []
+        while buckets:
+            try:
+                token_len = len(encrypt_payload(payload, room_code))
+            except Exception:
+                break
+            if token_len <= max_bytes:
+                break
+            drop = max(1, len(buckets) // 2)
+            buckets = buckets[drop:]
+            payload["buckets"] = buckets
+        return payload
 
     def merge_remote_payload(self, payload: dict[str, Any]) -> bool:
         """Merge a decrypted peer payload into local SQLite (idempotent CRDT-style)."""
@@ -646,33 +708,128 @@ class QuotaStore:
                 {"cost": 0.0, "turns": 0, "input_tokens": 0, "cache_tokens": 0, "output_tokens": 0, "tiers": {}},
             )
             entry["cost"] += float(r["weighted_cost"] or 0.0) * frac
-            entry["turns"] += int(r["turns"] or 0)
-            entry["input_tokens"] += int(r["input_tokens"] or 0)
-            entry["cache_tokens"] += int(r["cache_tokens"] or 0)
-            entry["output_tokens"] += int(r["output_tokens"] or 0)
+            if frac < 0.999:
+                entry["turns"] += int(round(int(r["turns"] or 0) * frac))
+                entry["input_tokens"] += int(round(int(r["input_tokens"] or 0) * frac))
+                entry["cache_tokens"] += int(round(int(r["cache_tokens"] or 0) * frac))
+                entry["output_tokens"] += int(round(int(r["output_tokens"] or 0) * frac))
+            else:
+                entry["turns"] += int(r["turns"] or 0)
+                entry["input_tokens"] += int(r["input_tokens"] or 0)
+                entry["cache_tokens"] += int(r["cache_tokens"] or 0)
+                entry["output_tokens"] += int(r["output_tokens"] or 0)
             entry["tiers"][r["tier"]] = entry["tiers"].get(r["tier"], 0.0) + float(r["weighted_cost"] or 0.0) * frac
         return by_dev
 
-    def compute_window_attribution(self, bucket_id: str, reset_time: str | None = None) -> dict[str, Any]:
+    def _calibrated_pct_per_cost(
+        self,
+        bucket_id: str,
+        grp: str,
+        devices: dict[str, dict[str, Any]],
+        max_ts: float,
+    ) -> float | None:
+        """Estimate % of quota burned per unit weighted_cost using only fully-synced intervals."""
+        cutoff = max_ts - 7 * 86400.0
+        rows = self.conn.execute(
+            """
+            SELECT captured_at, window_type, remaining_fraction, reset_time, reset_ts
+            FROM quota_snapshots
+            WHERE bucket_id=? AND captured_at >= ? AND captured_at <= ?
+            ORDER BY reset_time ASC, captured_at ASC
+            """,
+            (bucket_id, cutoff, max_ts),
+        ).fetchall()
+        if not rows:
+            return None
+
+        remote_devs = [d for d in devices.values() if not d.get("is_local")]
+
+        def all_remotes_synced(ts_end: float) -> bool:
+            return all(float(d.get("last_seen") or 0.0) >= ts_end - 90.0 for d in remote_devs)
+
+        by_reset: dict[str, list[sqlite3.Row]] = defaultdict(list)
+        for r in rows:
+            by_reset[str(r["reset_time"] or "")].append(r)
+
+        sum_pct = 0.0
+        sum_cost = 0.0
+        for rsnaps in by_reset.values():
+            wtype = rsnaps[0]["window_type"]
+            win_len = WINDOW_SECONDS.get(wtype, 5 * 3600)
+            first_ts = float(rsnaps[0]["captured_at"])
+            first_rem = float(rsnaps[0]["remaining_fraction"])
+            reset_ts = rsnaps[-1]["reset_ts"]
+            win_start = (float(reset_ts) - win_len) if reset_ts else (first_ts - win_len)
+
+            init_drop = max(0.0, (1.0 - first_rem) * 100.0)
+            if init_drop >= 0.5 and all_remotes_synced(first_ts):
+                init_costs = self._member_costs_in_range(grp, win_start, first_ts)
+                tot_c = sum(v["cost"] for v in init_costs.values())
+                if tot_c >= 50_000.0:
+                    sum_pct += init_drop
+                    sum_cost += tot_c
+
+            prev_ts = first_ts
+            prev_rem = first_rem
+            for s in rsnaps[1:]:
+                cur_ts = float(s["captured_at"])
+                cur_rem = float(s["remaining_fraction"])
+                delta_pct = (prev_rem - cur_rem) * 100.0
+                if delta_pct >= 0.5 and all_remotes_synced(cur_ts):
+                    costs = self._member_costs_in_range(grp, prev_ts, cur_ts)
+                    tot_c = sum(v["cost"] for v in costs.values())
+                    if tot_c >= 50_000.0:
+                        sum_pct += delta_pct
+                        sum_cost += tot_c
+                prev_ts = cur_ts
+                prev_rem = cur_rem
+
+        if sum_cost >= 50_000.0 and sum_pct > 0.0:
+            return sum_pct / sum_cost
+        return None
+
+    def compute_window_attribution(
+        self,
+        bucket_id: str,
+        reset_time: str | None = None,
+        as_of_ts: float | None = None,
+    ) -> dict[str, Any]:
         """Attribute total % used in a specific quota window across all synced devices."""
         if reset_time is None:
-            latest = self.conn.execute(
-                "SELECT reset_time FROM quota_snapshots WHERE bucket_id=? ORDER BY captured_at DESC LIMIT 1",
-                (bucket_id,),
-            ).fetchone()
+            if as_of_ts is not None:
+                latest = self.conn.execute(
+                    "SELECT reset_time FROM quota_snapshots WHERE bucket_id=? AND captured_at <= ? ORDER BY captured_at DESC LIMIT 1",
+                    (bucket_id, float(as_of_ts)),
+                ).fetchone()
+            else:
+                latest = self.conn.execute(
+                    "SELECT reset_time FROM quota_snapshots WHERE bucket_id=? ORDER BY captured_at DESC LIMIT 1",
+                    (bucket_id,),
+                ).fetchone()
             if not latest:
                 return {"bucket_id": bucket_id, "available": False}
             reset_time = latest["reset_time"]
 
-        snaps = self.conn.execute(
-            """
-            SELECT captured_at, grp, window_type, remaining_fraction, reset_time, reset_ts
-            FROM quota_snapshots
-            WHERE bucket_id=? AND reset_time=?
-            ORDER BY captured_at ASC
-            """,
-            (bucket_id, reset_time),
-        ).fetchall()
+        if as_of_ts is not None:
+            snaps = self.conn.execute(
+                """
+                SELECT captured_at, grp, window_type, remaining_fraction, reset_time, reset_ts
+                FROM quota_snapshots
+                WHERE bucket_id=? AND reset_time=? AND captured_at <= ?
+                ORDER BY captured_at ASC
+                """,
+                (bucket_id, reset_time, float(as_of_ts)),
+            ).fetchall()
+        else:
+            snaps = self.conn.execute(
+                """
+                SELECT captured_at, grp, window_type, remaining_fraction, reset_time, reset_ts
+                FROM quota_snapshots
+                WHERE bucket_id=? AND reset_time=?
+                ORDER BY captured_at ASC
+                """,
+                (bucket_id, reset_time),
+            ).fetchall()
         if not snaps:
             return {"bucket_id": bucket_id, "available": False}
 
@@ -680,44 +837,66 @@ class QuotaStore:
         wtype = snaps[0]["window_type"]
         win_len = WINDOW_SECONDS.get(wtype, 5 * 3600)
         last_snap = snaps[-1]
+        last_cap_ts = float(last_snap["captured_at"])
         reset_ts = last_snap["reset_ts"]
         win_start = (float(reset_ts) - win_len) if reset_ts else (float(snaps[0]["captured_at"]) - win_len)
-        win_end = float(reset_ts) if reset_ts else float(last_snap["captured_at"])
+        win_end = float(reset_ts) if reset_ts else last_cap_ts
+
+        devices = {
+            r["device_id"]: dict(r)
+            for r in self.conn.execute("SELECT * FROM devices ORDER BY is_local DESC, name ASC").fetchall()
+        }
+        calib_rate = self._calibrated_pct_per_cost(bucket_id, grp, devices, last_cap_ts)
+
+        def has_stale_missing_peer(cur_ts: float, interval_costs: dict[str, Any]) -> bool:
+            for d in devices.values():
+                if d.get("is_local"):
+                    continue
+                if float(d.get("last_seen") or 0.0) < cur_ts - 90.0 and d["device_id"] not in interval_costs:
+                    return True
+            return False
 
         pct_by_dev: dict[str, float] = defaultdict(float)
         unattributed_pct = 0.0
 
+        def attribute_interval(delta_pct: float, cur_ts: float, costs: dict[str, Any]) -> None:
+            nonlocal unattributed_pct
+            tot_c = sum(v["cost"] for v in costs.values())
+            if tot_c <= 0:
+                unattributed_pct += delta_pct
+                return
+            if calib_rate is not None and has_stale_missing_peer(cur_ts, costs):
+                expected_pct = tot_c * calib_rate
+                if delta_pct > expected_pct * 1.25:
+                    for did, v in costs.items():
+                        pct_by_dev[did] += expected_pct * (v["cost"] / tot_c)
+                    unattributed_pct += delta_pct - expected_pct
+                    return
+            for did, v in costs.items():
+                pct_by_dev[did] += delta_pct * (v["cost"] / tot_c)
+
         # 1. Attribute initial consumption prior to first snapshot in this window
         first_rem = float(snaps[0]["remaining_fraction"])
+        first_ts = float(snaps[0]["captured_at"])
         first_used_pct = max(0.0, (1.0 - first_rem) * 100.0)
         if first_used_pct > 0.001:
-            init_costs = self._member_costs_in_range(grp, win_start, float(snaps[0]["captured_at"]))
-            tot_c = sum(v["cost"] for v in init_costs.values())
-            if tot_c > 0:
-                for did, v in init_costs.items():
-                    pct_by_dev[did] += first_used_pct * (v["cost"] / tot_c)
-            else:
-                unattributed_pct += first_used_pct
+            init_costs = self._member_costs_in_range(grp, win_start, first_ts)
+            attribute_interval(first_used_pct, first_ts, init_costs)
 
         # 2. Attribute every observed delta between consecutive snapshots
         prev_rem = first_rem
-        prev_ts = float(snaps[0]["captured_at"])
+        prev_ts = first_ts
         for s in snaps[1:]:
             cur_rem = float(s["remaining_fraction"])
             cur_ts = float(s["captured_at"])
             delta_pct = (prev_rem - cur_rem) * 100.0
             if delta_pct > 0.001:
                 costs = self._member_costs_in_range(grp, prev_ts, cur_ts)
-                tot_c = sum(v["cost"] for v in costs.values())
-                if tot_c > 0:
-                    for did, v in costs.items():
-                        pct_by_dev[did] += delta_pct * (v["cost"] / tot_c)
-                else:
-                    unattributed_pct += delta_pct
+                attribute_interval(delta_pct, cur_ts, costs)
             prev_rem = cur_rem
             prev_ts = cur_ts
 
-        full_stats = self._member_costs_in_range(grp, win_start, max(win_end, float(last_snap["captured_at"])))
+        full_stats = self._member_costs_in_range(grp, win_start, max(win_end, last_cap_ts))
         total_used_pct = max(0.0, (1.0 - float(last_snap["remaining_fraction"])) * 100.0)
 
         attr_sum = sum(pct_by_dev.values()) + unattributed_pct
@@ -727,10 +906,6 @@ class QuotaStore:
                 pct_by_dev[did] *= scale
             unattributed_pct *= scale
 
-        devices = {
-            r["device_id"]: dict(r)
-            for r in self.conn.execute("SELECT * FROM devices ORDER BY is_local DESC, name ASC").fetchall()
-        }
         all_dids = list(devices.keys())
         for did in list(pct_by_dev.keys()) + list(full_stats.keys()):
             if did not in devices:
@@ -760,6 +935,16 @@ class QuotaStore:
                 "top_models": [t[0] for t in top_tiers],
             })
 
+        stale_peers = [
+            {
+                "device_id": d["device_id"],
+                "name": d["name"],
+                "last_seen": d["last_seen"],
+            }
+            for d in devices.values()
+            if not d.get("is_local") and float(d.get("last_seen") or 0.0) < last_cap_ts - 90.0
+        ]
+
         return {
             "bucket_id": bucket_id,
             "available": True,
@@ -768,10 +953,12 @@ class QuotaStore:
             "reset_time": reset_time,
             "reset_ts": reset_ts,
             "window_start": win_start,
-            "last_checked": float(last_snap["captured_at"]),
+            "last_checked": last_cap_ts,
             "remaining_pct": round(float(last_snap["remaining_fraction"]) * 100.0, 2),
             "used_pct": round(total_used_pct, 2),
             "unattributed_pct": round(unattributed_pct, 2),
+            "calibrated_pct_per_1m": round(calib_rate * 1_000_000.0, 2) if calib_rate is not None else None,
+            "stale_peers": stale_peers,
             "members": members_out,
         }
 
@@ -934,9 +1121,311 @@ class QuotaStore:
             "members": members_out,
             "hourly": hourly_rows,
             "windows": {
-                bid: self.compute_window_attribution(bid)
+                bid: self.compute_window_attribution(bid, as_of_ts=(t1 if t1 < _now_ts() else None))
                 for bid in ("gemini-5h", "gemini-weekly", "3p-5h", "3p-weekly")
             },
+            "hotspots": self._build_conversation_hotspots(t0, t1, limit=5),
+            "model_breakdown": self._model_breakdown_in_range(t0, t1),
+            "burn_rates": self._compute_burn_rates(t1 if t1 < _now_ts() else _now_ts()),
+            "alerts": [
+                dict(r)
+                for r in self.conn.execute(
+                    "SELECT alert_key, created_at, kind, title, body FROM alerts_log "
+                    "WHERE created_at >= ? AND created_at < ? ORDER BY created_at DESC LIMIT 8",
+                    (t0, t1),
+                ).fetchall()
+            ],
+        }
+
+    def _model_breakdown_in_range(self, t0: float, t1: float) -> list[dict[str, Any]]:
+        rows = self.conn.execute(
+            """
+            SELECT model, tier, grp, COUNT(*) AS turns,
+                   SUM(input_tokens) AS in_tok,
+                   SUM(cache_tokens) AS ca_tok,
+                   SUM(output_tokens) AS out_tok,
+                   SUM(weighted_cost) AS wc
+            FROM local_turns
+            WHERE ts >= ? AND ts < ?
+            GROUP BY model, tier, grp
+            ORDER BY wc DESC
+            """,
+            (t0, t1),
+        ).fetchall()
+        tot_wc = sum(float(r["wc"] or 0.0) for r in rows)
+        out = []
+        for r in rows:
+            wc = float(r["wc"] or 0.0)
+            out.append({
+                "model": r["model"],
+                "tier": r["tier"],
+                "group": r["grp"],
+                "turns": int(r["turns"] or 0),
+                "input_tokens": int(r["in_tok"] or 0),
+                "cache_tokens": int(r["ca_tok"] or 0),
+                "output_tokens": int(r["out_tok"] or 0),
+                "weighted_cost": round(wc, 1),
+                "share_pct": round((wc / tot_wc) * 100.0, 1) if tot_wc > 0 else 0.0,
+            })
+        return out
+
+    def _compute_burn_rates(self, as_of_ts: float | None = None) -> dict[str, Any]:
+        ref_ts = float(as_of_ts) if as_of_ts is not None else _now_ts()
+        out: dict[str, Any] = {}
+        for bid in ("gemini-5h", "gemini-weekly", "3p-5h", "3p-weekly"):
+            latest = self.conn.execute(
+                "SELECT reset_time FROM quota_snapshots WHERE bucket_id=? AND captured_at <= ? "
+                "ORDER BY captured_at DESC LIMIT 1",
+                (bid, ref_ts),
+            ).fetchone()
+            if not latest:
+                out[bid] = {"available": False}
+                continue
+            rtime = latest["reset_time"]
+            snaps = self.conn.execute(
+                """
+                SELECT captured_at, grp, window_type, remaining_fraction, reset_ts
+                FROM quota_snapshots
+                WHERE bucket_id=? AND reset_time=? AND captured_at <= ?
+                ORDER BY captured_at ASC
+                """,
+                (bid, rtime, ref_ts),
+            ).fetchall()
+            if not snaps:
+                out[bid] = {"available": False}
+                continue
+            first_s = snaps[0]
+            last_s = snaps[-1]
+            grp = first_s["grp"]
+            wtype = first_s["window_type"]
+            win_len = WINDOW_SECONDS.get(wtype, 5 * 3600)
+            last_ts = float(last_s["captured_at"])
+            last_rem = float(last_s["remaining_fraction"])
+            rem_pct = round(last_rem * 100.0, 2)
+            used_pct = max(0.0, (1.0 - last_rem) * 100.0)
+            reset_ts = last_s["reset_ts"]
+            win_start = (float(reset_ts) - win_len) if reset_ts else (float(first_s["captured_at"]) - win_len)
+
+            span_s = last_ts - float(first_s["captured_at"])
+            if len(snaps) >= 2 and span_s >= 60.0:
+                drop_pct = max(0.0, (float(first_s["remaining_fraction"]) - last_rem) * 100.0)
+                pct_per_hour = drop_pct / (span_s / 3600.0)
+            else:
+                elapsed_s = max(300.0, last_ts - win_start)
+                pct_per_hour = used_pct / (elapsed_s / 3600.0)
+
+            est_hours_left = round(rem_pct / pct_per_hour, 1) if pct_per_hour > 0.05 else None
+
+            cutoff_15m = last_ts - 900.0
+            recent_15m_drop_pct = 0.0
+            older_15m = [s for s in snaps if float(s["captured_at"]) >= cutoff_15m]
+            if len(older_15m) >= 2:
+                max_rem_15m = max(float(s["remaining_fraction"]) for s in older_15m)
+                recent_15m_drop_pct = max(0.0, (max_rem_15m - last_rem) * 100.0)
+
+            cost_row = self.conn.execute(
+                "SELECT SUM(weighted_cost) AS wc FROM member_buckets WHERE grp=? AND bucket_ts >= ? AND bucket_ts <= ?",
+                (grp, _bucket_start(win_start), _bucket_start(last_ts)),
+            ).fetchone()
+            total_cost = float(cost_row["wc"] or 0.0) if cost_row else 0.0
+            pct_per_1m_cost = (
+                round(used_pct / (total_cost / 1_000_000.0), 3)
+                if total_cost >= 100_000.0 and used_pct > 0.1
+                else None
+            )
+
+            out[bid] = {
+                "available": True,
+                "remaining_pct": rem_pct,
+                "used_pct": round(used_pct, 2),
+                "pct_per_hour": round(pct_per_hour, 2),
+                "est_hours_left": est_hours_left,
+                "recent_15m_drop_pct": round(recent_15m_drop_pct, 2),
+                "pct_per_1m_cost": pct_per_1m_cost,
+            }
+        return out
+
+    def _build_conversation_hotspots(self, t0: float, t1: float, limit: int = 6) -> list[dict[str, Any]]:
+        rows = self.conn.execute(
+            """
+            SELECT l.conv_id,
+                   COUNT(*) AS turns,
+                   MAX(l.input_tokens + l.cache_tokens) AS peak_ctx,
+                   SUM(l.input_tokens) AS in_tok,
+                   SUM(l.cache_tokens) AS ca_tok,
+                   SUM(l.output_tokens) AS out_tok,
+                   SUM(l.weighted_cost) AS wc,
+                   MIN(l.ts) AS first_ts,
+                   MAX(l.ts) AS last_ts,
+                   COALESCE(c.user_msgs, 0) AS user_msgs,
+                   COALESCE(c.error_steps, 0) AS error_steps
+            FROM local_turns l
+            LEFT JOIN conv_stats c ON c.conv_id = l.conv_id
+            WHERE l.ts >= ? AND l.ts < ?
+            GROUP BY l.conv_id
+            ORDER BY wc DESC
+            """,
+            (t0, t1),
+        ).fetchall()
+        if not rows:
+            return []
+        tot_wc = sum(float(r["wc"] or 0.0) for r in rows)
+        out: list[dict[str, Any]] = []
+        recent_cutoff = t1 - 600.0
+        for r in rows[:limit]:
+            cid = r["conv_id"]
+            turns = int(r["turns"] or 0)
+            peak_ctx = int(r["peak_ctx"] or 0)
+            in_tok = int(r["in_tok"] or 0)
+            ca_tok = int(r["ca_tok"] or 0)
+            out_tok = int(r["out_tok"] or 0)
+            wc = float(r["wc"] or 0.0)
+            user_msgs = int(r["user_msgs"] or 0)
+            error_steps = int(r["error_steps"] or 0)
+
+            top_m_row = self.conn.execute(
+                "SELECT model, SUM(weighted_cost) AS mwc FROM local_turns "
+                "WHERE conv_id=? AND ts >= ? AND ts < ? GROUP BY model ORDER BY mwc DESC LIMIT 1",
+                (cid, t0, t1),
+            ).fetchone()
+            top_model = str(top_m_row["model"]) if top_m_row else ""
+
+            t10_row = self.conn.execute(
+                "SELECT COUNT(*) AS c FROM local_turns WHERE conv_id=? AND ts >= ? AND ts < ?",
+                (cid, recent_cutoff, t1),
+            ).fetchone()
+            turns_10m = int(t10_row["c"] or 0) if t10_row else 0
+
+            turn_ratio = round(turns / user_msgs, 1) if user_msgs > 0 else None
+            denom = in_tok + ca_tok
+            cache_hit_pct = round((ca_tok / denom) * 100.0, 1) if denom > 0 else 0.0
+            share_pct = round((wc / tot_wc) * 100.0, 1) if tot_wc > 0 else 0.0
+
+            flags: list[str] = []
+            if peak_ctx >= 250_000:
+                flags.append("critical_ctx")
+            elif peak_ctx >= 150_000:
+                flags.append("high_ctx")
+            if turns_10m >= 40 or (turn_ratio is not None and turn_ratio >= 25.0 and turns >= 25):
+                flags.append("tool_loop")
+            if error_steps >= 10 and peak_ctx >= 100_000:
+                flags.append("error_churn")
+            if cache_hit_pct < 50.0 and peak_ctx >= 100_000 and turns >= 5:
+                flags.append("cache_miss")
+            m_low = top_model.lower()
+            if any(k in m_low for k in ("neon-high", "neon-xhigh", "opus")) and turns >= 20:
+                flags.append("heavy_model")
+
+            out.append({
+                "conv_id": cid,
+                "short_id": cid[:8],
+                "turns": turns,
+                "user_msgs": user_msgs,
+                "turn_ratio": turn_ratio,
+                "peak_ctx": peak_ctx,
+                "input_tokens": in_tok,
+                "cache_tokens": ca_tok,
+                "output_tokens": out_tok,
+                "cache_hit_pct": cache_hit_pct,
+                "error_steps": error_steps,
+                "weighted_cost": round(wc, 1),
+                "share_pct": share_pct,
+                "top_model": top_model,
+                "turns_last_10m": turns_10m,
+                "first_ts": float(r["first_ts"] or 0.0),
+                "last_ts": float(r["last_ts"] or 0.0),
+                "flags": flags,
+            })
+        return out
+
+    def get_burn_diagnostics(self, hours: int = 24) -> dict[str, Any]:
+        now = _now_ts()
+        t0 = now - hours * 3600.0
+        hotspots = self._build_conversation_hotspots(t0, now, limit=6)
+        burn_rates = self._compute_burn_rates(now)
+        model_breakdown = self._model_breakdown_in_range(t0, now)
+        warnings: list[dict[str, Any]] = []
+
+        active_cutoff = now - 1800.0
+        for h in hotspots:
+            if h["last_ts"] < active_cutoff:
+                continue
+            sid = h["short_id"]
+            if "critical_ctx" in h["flags"]:
+                warnings.append({
+                    "severity": "critical",
+                    "code": "critical_ctx",
+                    "conv_id": h["conv_id"],
+                    "title": f"Bloated context ({h['peak_ctx'] // 1000}K) in chat {sid}",
+                    "detail": f"Chat {sid} hit {h['peak_ctx']:,} context tokens across {h['turns']} turns ({h['share_pct']:.0f}% of 24h burn).",
+                    "recommendation": "Run /compact or start a fresh chat to stop re-sending huge history every turn.",
+                })
+            elif "high_ctx" in h["flags"]:
+                warnings.append({
+                    "severity": "warn",
+                    "code": "high_ctx",
+                    "conv_id": h["conv_id"],
+                    "title": f"Large context ({h['peak_ctx'] // 1000}K) in chat {sid}",
+                    "detail": f"Chat {sid} reached {h['peak_ctx']:,} context tokens ({h['share_pct']:.0f}% of 24h burn).",
+                    "recommendation": "Consider running /compact soon to keep quota burn low.",
+                })
+            if "tool_loop" in h["flags"]:
+                warnings.append({
+                    "severity": "critical",
+                    "code": "tool_loop",
+                    "conv_id": h["conv_id"],
+                    "title": f"Possible tool-call loop in chat {sid}",
+                    "detail": f"{h['turns_last_10m']} turns in last 10m (ratio {h['turn_ratio'] or '?'}x model turns per user message).",
+                    "recommendation": "Check the active agent task for repeating retries or loops.",
+                })
+            if "error_churn" in h["flags"]:
+                warnings.append({
+                    "severity": "warn",
+                    "code": "error_churn",
+                    "conv_id": h["conv_id"],
+                    "title": f"High error/retry churn in chat {sid}",
+                    "detail": f"{h['error_steps']} failed/non-zero steps inside a {h['peak_ctx'] // 1000}K context chat.",
+                    "recommendation": "Pause and fix the root error directly instead of letting retries burn context.",
+                })
+            if "cache_miss" in h["flags"]:
+                warnings.append({
+                    "severity": "warn",
+                    "code": "cache_miss",
+                    "conv_id": h["conv_id"],
+                    "title": f"Low cache hit ({h['cache_hit_pct']:.0f}%) in chat {sid}",
+                    "detail": f"Un-cached input tokens cost ~10x more than cached reads in a {h['peak_ctx'] // 1000}K chat.",
+                    "recommendation": "Avoid switching models mid-thread or leaving long gaps between prompts.",
+                })
+
+        g5 = burn_rates.get("gemini-5h") or {}
+        if g5.get("available") and float(g5.get("recent_15m_drop_pct") or 0.0) >= 15.0:
+            top_sid = hotspots[0]["short_id"] if hotspots else "unknown"
+            warnings.append({
+                "severity": "critical",
+                "code": "velocity_5h",
+                "conv_id": hotspots[0]["conv_id"] if hotspots else "",
+                "title": f"Rapid 5-hour burn: -{g5['recent_15m_drop_pct']:.1f}% in 15m",
+                "detail": f"Gemini 5h pool dropped {g5['recent_15m_drop_pct']:.1f}% in 15 minutes (top chat: {top_sid}).",
+                "recommendation": "Switch routine tasks to Gemini Helium/Hydrogen or start a fresh chat.",
+            })
+        gw = burn_rates.get("gemini-weekly") or {}
+        if gw.get("available") and float(gw.get("recent_15m_drop_pct") or 0.0) >= 5.0:
+            top_sid = hotspots[0]["short_id"] if hotspots else "unknown"
+            warnings.append({
+                "severity": "critical",
+                "code": "velocity_weekly",
+                "conv_id": hotspots[0]["conv_id"] if hotspots else "",
+                "title": f"Rapid weekly burn: -{gw['recent_15m_drop_pct']:.1f}% in 15m",
+                "detail": f"Gemini weekly pool dropped {gw['recent_15m_drop_pct']:.1f}% in 15 minutes (top chat: {top_sid}).",
+                "recommendation": "Check heavy Neon High/XHigh sessions immediately.",
+            })
+
+        return {
+            "window_hours": hours,
+            "hotspots": hotspots,
+            "burn_rates": burn_rates,
+            "model_breakdown": model_breakdown,
+            "warnings": warnings,
         }
 
     def list_available_dates(self, limit: int = 30) -> list[str]:
@@ -985,4 +1474,5 @@ class QuotaStore:
             "agy_status": agy_status,
             "active_pauses": self.get_active_pauses(),
             "alerts": self.get_recent_alerts(10),
+            "diagnostics": self.get_burn_diagnostics(24),
         }

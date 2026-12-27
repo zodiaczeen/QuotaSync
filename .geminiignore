@@ -1,0 +1,71 @@
+# Universal .geminiignore for QuotaSync + Clash Studio / BaseLens
+
+# Environments & caches
+.venv/
+venv/
+env/
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+.mypy_cache/
+node_modules/
+.cache/
+
+# Build outputs & installers
+dist/
+build/
+Output/
+*.spec
+*.exe
+*.dll
+*.so
+*.apk
+*.msi
+
+# ML weights, datasets & extracted game assets
+*.onnx
+*.pt
+*.pth
+*.ckpt
+*.safetensors
+*.engine
+*.zip
+*.tar
+*.tar.gz
+*.7z
+synth_*/
+retrain_*/
+dataset*/
+runs/
+yolo_runs/
+sc2_tools/extracted*/
+
+# Runtime data, databases, logs & media
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+*.log
+*.jsonl
+browser_profile/
+reports/
+*.png
+*.jpg
+*.jpeg
+*.webp
+*.mp4
+*.mkv
+*.pdf
+
+# Secrets & credentials
+.env
+.env.*
+*token*
+*secret*
+*credential*
+*.pem
+*.key
+kaggle.json
+client_secret*.json

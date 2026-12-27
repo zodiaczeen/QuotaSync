@@ -42,13 +42,18 @@ def _fmt_tok(n: int) -> str:
 
 
 class _PdfCanvas:
-    """Minimal Letter-size (612x792) vector PDF 1.4 stream builder."""
+    """Minimal multi-page Letter-size (612x792) vector PDF 1.4 stream builder."""
 
     W = 612.0
     H = 792.0
 
     def __init__(self) -> None:
-        self.ops: list[str] = []
+        self.pages: list[list[str]] = [[]]
+        self.ops = self.pages[0]
+
+    def new_page(self) -> None:
+        self.pages.append([])
+        self.ops = self.pages[-1]
 
     def rect(self, x: float, y: float, w: float, h: float, fill: tuple[float, float, float] | None = None,
              stroke: tuple[float, float, float] | None = None, line_w: float = 0.75) -> None:
@@ -76,16 +81,29 @@ class _PdfCanvas:
         )
 
     def build(self) -> bytes:
-        content = "\n".join(self.ops).encode("latin-1", "replace")
+        # Object IDs: 1=Catalog, 2=Pages, 3=Helvetica, 4=Helvetica-Bold, then pairs of (Page, Content)
+        num_pages = len(self.pages)
+        page_ids = [5 + i * 2 for i in range(num_pages)]
+        kids_str = " ".join(f"{pid} 0 R" for pid in page_ids)
+
         objs: list[bytes] = [
             b"1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n",
-            b"2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n",
-            b"3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] "
-            b"/Resources << /Font << /F1 4 0 R /F2 5 0 R >> >> /Contents 6 0 R >> endobj\n",
-            b"4 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> endobj\n",
-            b"5 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >> endobj\n",
-            f"6 0 obj << /Length {len(content)} >> stream\n".encode("ascii") + content + b"\nendstream endobj\n",
+            f"2 0 obj << /Type /Pages /Kids [{kids_str}] /Count {num_pages} >> endobj\n".encode("ascii"),
+            b"3 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> endobj\n",
+            b"4 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >> endobj\n",
         ]
+        for i, ops in enumerate(self.pages):
+            pid = 5 + i * 2
+            cid = pid + 1
+            content = "\n".join(ops).encode("latin-1", "replace")
+            objs.append(
+                f"{pid} 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] "
+                f"/Resources << /Font << /F1 3 0 R /F2 4 0 R >> >> /Contents {cid} 0 R >> endobj\n".encode("ascii")
+            )
+            objs.append(
+                f"{cid} 0 obj << /Length {len(content)} >> stream\n".encode("ascii") + content + b"\nendstream endobj\n"
+            )
+
         out = bytearray(b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n")
         offsets = [0]
         for o in objs:
@@ -156,12 +174,16 @@ def generate_daily_pdf(store: QuotaStore, date_str: str | None = None, out_path:
         row_y = y - 62 if i < 2 else y - 134
         c.rect(wx, row_y, 260, 56, fill=(0.97, 0.98, 0.995), stroke=border, line_w=0.8)
         wobj = summary["windows"].get(bid) or {}
-        c.text(wx + 12, row_y + 40, label, size=9.0, bold=True, color=dark)
+        br = (summary.get("burn_rates") or {}).get(bid) or {}
+        c.text(wx + 12, row_y + 42, label, size=9.0, bold=True, color=dark)
         if wobj.get("available"):
             rem = wobj["remaining_pct"]
             used = wobj["used_pct"]
-            c.text(wx + 12, row_y + 24, f"{rem:.1f}% left   ({used:.1f}% used)", size=11.0, bold=True, color=(0.06, 0.36, 0.56))
-            _draw_split_bar(c, wx + 12, row_y + 10, 236, 8, wobj)
+            c.text(wx + 12, row_y + 26, f"{rem:.1f}% left  ({used:.1f}% used)", size=10.5, bold=True, color=(0.06, 0.36, 0.56))
+            if br.get("available") and float(br.get("pct_per_hour") or 0.0) > 0.05:
+                eta = f"  (~{br['est_hours_left']}h left)" if br.get("est_hours_left") is not None else ""
+                c.text(wx + 12, row_y + 17, f"Burn: {br['pct_per_hour']:.1f}%/hr{eta}", size=7.2, color=muted)
+            _draw_split_bar(c, wx + 12, row_y + 7, 236, 7, wobj)
         else:
             c.text(wx + 12, row_y + 22, "Waiting for quota snapshot", size=9.5, color=muted)
 
@@ -204,30 +226,37 @@ def generate_daily_pdf(store: QuotaStore, date_str: str | None = None, out_path:
         c.line(36, y - 5, 576, y - 5, border, 0.5)
         y -= 22
 
-    # Section 3: Hourly Activity Table (up to 16 active hours so everything fits on 1 crisp page)
-    y -= 18
-    if y > 110:
-        c.text(36, y, "ACTIVE HOURS TIMELINE", size=10.5, bold=True, color=accent)
-        y -= 18
-        if not summary["hourly"]:
-            c.text(36, y, "No local or synced turns recorded on this date yet.", size=9.0, color=muted)
+    # Section 3 (Page 1): Model Tier Breakdown
+    models_bd = summary.get("model_breakdown") or []
+    y -= 20
+    if y > 130:
+        c.text(36, y, "MODEL TIER BREAKDOWN (LOCAL)", size=10.5, bold=True, color=accent)
+        y -= 16
+        if not models_bd:
+            c.text(36, y, "No local model turns recorded on this date.", size=8.8, color=muted)
         else:
             c.rect(36, y - 4, 540, 18, fill=(0.92, 0.95, 0.98))
-            c.text(44, y + 1, "Hour", size=8.2, bold=True, color=dark)
-            c.text(110, y + 1, "Turns", size=8.2, bold=True, color=dark)
-            c.text(170, y + 1, "Who Used It", size=8.2, bold=True, color=dark)
+            c.text(44, y + 1, "Model ID", size=8.2, bold=True, color=dark)
+            c.text(245, y + 1, "Turns", size=8.2, bold=True, color=dark)
+            c.text(300, y + 1, "In / Cache / Out", size=8.2, bold=True, color=dark)
+            c.text(435, y + 1, "Share %", size=8.2, bold=True, color=dark)
             y -= 19
-            for hr in summary["hourly"][-14:]:
-                if y < 60:
+            for mb in models_bd[:8]:
+                if y < 68:
                     break
-                c.text(44, y + 2, hr["label"], size=8.2, bold=True, color=dark)
-                c.text(110, y + 2, str(hr["total_turns"]), size=8.2, color=dark)
-                desc = "  |  ".join(f"{m['name']}: {m['turns']}t ({m['share_pct']:.0f}%)" for m in hr["members"])
-                c.text(170, y + 2, desc[:82], size=8.0, color=muted)
+                c.text(44, y + 2, mb["model"][:34], size=8.1, bold=True, color=dark)
+                c.text(245, y + 2, str(mb["turns"]), size=8.1, color=dark)
+                tok_s = f"{_fmt_tok(mb['input_tokens'])} / {_fmt_tok(mb['cache_tokens'])} / {_fmt_tok(mb['output_tokens'])}"
+                c.text(300, y + 2, tok_s, size=7.8, color=muted)
+                share_p = float(mb.get("share_pct") or 0.0)
+                c.text(435, y + 2, f"{share_p:.1f}%", size=8.1, bold=True, color=dark)
+                bar_w = max(1.0, min(86.0, 86.0 * (share_p / 100.0)))
+                c.rect(482, y + 1, 86, 7, fill=(0.90, 0.93, 0.96))
+                c.rect(482, y + 1, bar_w, 7, fill=accent)
                 c.line(36, y - 4, 576, y - 4, (0.90, 0.92, 0.95), 0.4)
-                y -= 16
+                y -= 17
 
-    # Footer
+    # Page 1 Footer
     c.line(36, 44, 576, 44, border, 0.6)
     c.text(
         36, 30,
@@ -235,6 +264,97 @@ def generate_daily_pdf(store: QuotaStore, date_str: str | None = None, out_path:
         size=7.8,
         color=muted,
     )
+
+    hotspots = summary.get("hotspots") or []
+    hourly = summary.get("hourly") or []
+    alerts = summary.get("alerts") or []
+    if hotspots or hourly or alerts:
+        c.new_page()
+        c.rect(0, 744, 612, 48, fill=dark)
+        c.rect(0, 740, 612, 4, fill=(0.22, 0.91, 1.0))
+        c.text(36, 764, f"QuotaSync  |  Diagnostics & Timeline  ({day_str})", size=14, bold=True, color=(1, 1, 1))
+        y = 716
+
+        # Quota Burn Hotspots
+        c.text(36, y, "QUOTA BURN HOTSPOTS (TOP HEAVY CONVERSATIONS)", size=10.5, bold=True, color=accent)
+        y -= 18
+        if not hotspots:
+            c.text(36, y, "No heavy conversations recorded on this date.", size=8.8, color=muted)
+            y -= 20
+        else:
+            c.rect(36, y - 4, 540, 18, fill=(0.92, 0.95, 0.98))
+            hcols = [
+                (42, "Chat ID"), (102, "Model"), (218, "U/M (Ratio)"),
+                (292, "Peak Ctx"), (346, "Cache %"), (396, "Errs"),
+                (432, "Share"), (478, "Flags"),
+            ]
+            for cx, cname in hcols:
+                c.text(cx, y + 1, cname, size=7.8, bold=True, color=dark)
+            y -= 20
+            for h in hotspots[:5]:
+                c.text(42, y + 2, h["short_id"], size=8.0, bold=True, color=dark)
+                c.text(102, y + 2, (h.get("top_model") or "-")[:20], size=7.4, color=muted)
+                ratio_s = f"{h['turn_ratio']:.1f}x" if h.get("turn_ratio") is not None else "-"
+                c.text(218, y + 2, f"{h['user_msgs']}/{h['turns']} ({ratio_s})", size=7.6, color=dark)
+                c.text(292, y + 2, _fmt_tok(h["peak_ctx"]), size=7.8, color=dark)
+                c.text(346, y + 2, f"{h['cache_hit_pct']:.0f}%", size=7.8, color=dark)
+                c.text(396, y + 2, str(h["error_steps"]), size=7.8, color=dark)
+                c.text(432, y + 2, f"{h['share_pct']:.0f}%", size=7.8, bold=True, color=dark)
+                flags_s = ", ".join(h.get("flags") or [])[:22] or "ok"
+                c.text(478, y + 2, flags_s, size=7.2, color=(0.75, 0.22, 0.22) if h.get("flags") else muted)
+                c.line(36, y - 4, 576, y - 4, border, 0.4)
+                y -= 19
+
+        # Active Hours Timeline
+        y -= 18
+        if y > 130:
+            c.text(36, y, "ACTIVE HOURS TIMELINE", size=10.5, bold=True, color=accent)
+            y -= 18
+            if not hourly:
+                c.text(36, y, "No local or synced turns recorded on this date yet.", size=9.0, color=muted)
+                y -= 18
+            else:
+                c.rect(36, y - 4, 540, 18, fill=(0.92, 0.95, 0.98))
+                c.text(44, y + 1, "Hour", size=8.2, bold=True, color=dark)
+                c.text(110, y + 1, "Turns", size=8.2, bold=True, color=dark)
+                c.text(170, y + 1, "Who Used It", size=8.2, bold=True, color=dark)
+                y -= 19
+                for hr in hourly[-14:]:
+                    if y < 140:
+                        break
+                    c.text(44, y + 2, hr["label"], size=8.2, bold=True, color=dark)
+                    c.text(110, y + 2, str(hr["total_turns"]), size=8.2, color=dark)
+                    desc = "  |  ".join(f"{m['name']}: {m['turns']}t ({m['share_pct']:.0f}%)" for m in hr["members"])
+                    c.text(170, y + 2, desc[:82], size=8.0, color=muted)
+                    c.line(36, y - 4, 576, y - 4, (0.90, 0.92, 0.95), 0.4)
+                    y -= 16
+
+        # Alerts & Incidents Logged Today
+        y -= 18
+        if y > 90:
+            c.text(36, y, "ALERTS & INCIDENTS LOGGED TODAY", size=10.5, bold=True, color=accent)
+            y -= 18
+            if not alerts:
+                c.text(36, y, "No alerts or anomalies triggered today.", size=8.6, color=muted)
+            else:
+                for a in alerts[:6]:
+                    if y < 62:
+                        break
+                    ts_s = datetime.fromtimestamp(float(a["created_at"])).astimezone().strftime("%H:%M")
+                    c.text(42, y + 2, f"[{ts_s}] {a['title']}"[:95], size=8.0, bold=True, color=dark)
+                    y -= 11
+                    c.text(52, y + 2, str(a.get("body") or "")[:105], size=7.4, color=muted)
+                    c.line(36, y - 3, 576, y - 3, (0.90, 0.92, 0.95), 0.4)
+                    y -= 13
+
+        # Page 2 Footer
+        c.line(36, 44, 576, 44, border, 0.6)
+        c.text(
+            36, 30,
+            f"Page 2  |  QuotaSync v{APP_VERSION}  |  Zero chat text recorded  |  github.com/{GITHUB_REPO}",
+            size=7.8,
+            color=muted,
+        )
 
     target.write_bytes(c.build())
     return target
